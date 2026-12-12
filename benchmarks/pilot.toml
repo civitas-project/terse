@@ -1,0 +1,93 @@
+# Terse empirical pilot configuration (small, reproducible).
+#
+# No live model calls are made unless the operator explicitly authorizes
+# them with TERSE_LIVE_EVAL=1. Because network egress is shared (bubblewrap
+# cannot filter it), live execution also requires the separate explicit
+# acceptance TERSE_ACCEPT_SHARED_NETWORK=1. This file is the pilot plan, not a
+# claim.
+
+kind = "terse-empirical-pilot"
+# Configured, validated and isolation-verified on the pilot host; live
+# execution still requires explicit operator authorization.
+status = "ready-not-authorized"
+# A pilot is a small sample, not a qualification of every supported workload.
+scope = "pilot"
+
+[harness]
+name = "opencode"
+version_pin = "v2.4.5"
+format = "json"
+# Explicitly selected free model (operator decision, 2026-12-09). Substituting
+# another provider or a paid model requires an explicit operator decision,
+# never a silent default.
+model = "opencode/subq-savant-1.4-free"
+
+[design]
+# Matched native/Terse pairs per (task, trial); arm order is seeded/balanced.
+trials_per_task = 3
+seed = 20261208
+tasks = [
+  "explore-components",   # small outputs: correct bypass workload
+  "investigate-failure",  # tool-output reduction
+  "recover-evidence",     # tool-output reduction + recovery
+  "compile-context",      # context compilation
+]
+pairs = "matched"
+
+[environment]
+cache_policy = "fresh-workspace"
+workspace = "fresh temp dir per run"
+global_config = "not mounted into the sandbox; a fresh HOME is used"
+oracle_fixtures = "snapshotted outside the sandbox; /tmp is private"
+# Bubblewrap sandbox, validated by harmless offline probes through the same
+# invocation as live runs (host home and /tmp hidden, host read-only,
+# workspace writable, env allowlisted, pid namespace isolated).
+isolation = "bubblewrap"
+# Bubblewrap alone cannot filter egress; live model requests need provider
+# access. An approved proxy would be required for a strict network allowlist.
+network = "shared"
+
+[accounting]
+require_complete_usage = true
+# Contradicted subset semantics abort the schedule. Consistent but
+# unexercised semantics (for example zero cache/reasoning tokens) are
+# tolerated only inside this bounded pilot: they stay UNKNOWN, never become
+# a qualified measurement, and AC-14 cannot qualify from them.
+require_verified_token_semantics = true
+require_matched_pairs = true
+require_oracle_intact = true
+require_configuration_equivalence = true
+
+[budgets]
+timeout_s = 280
+max_trials = 36
+max_total_tokens = 2_000_000
+max_wall_seconds = 7_200
+
+[artifacts]
+out = "benchmarks/results/pilot.json"
+persist_raw_records = true
+persist_schedule = true
+persist_uncertainty = true
+persist_token_semantics = true
+
+[commands]
+dry_run = "uv run python benchmarks/eval_paired.py --dry-run --pilot benchmarks/pilot.toml"
+readiness = "uv run python benchmarks/eval_paired.py --readiness-report --pilot benchmarks/pilot.toml --out benchmarks/results/pilot-readiness.json"
+# Only after explicit authorization, shared-network acceptance, and a
+# READY_FOR_AUTHORIZED_PILOT readiness state: validated isolation, passed
+# offline validation, and all mandatory runtime probes validated against the
+# effective execution configuration. Model and harness stay pinned.
+live = "TERSE_LIVE_EVAL=1 TERSE_ACCEPT_SHARED_NETWORK=1 uv run python benchmarks/eval_paired.py --pilot benchmarks/pilot.toml"
+
+[stop_rules]
+# A pilot is not a qualification. Stop and report; never rerun until the
+# interval looks positive.
+abort_on = [
+  "correctness_regression",
+  "per_workload_regression",
+  "optimization_not_exercised",
+  "configuration_mismatch",
+  "unverified_token_semantics",
+  "accounting_unavailable",
+]

@@ -1,0 +1,93 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      # .python-version (3.12) must not override the matrix interpreter.
+      UV_PYTHON: ${{ matrix.python-version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Cache uv downloads (per-interpreter)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            uv-${{ runner.os }}-${{ matrix.python-version }}-
+      - name: Install pinned Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Lock check and locked sync
+        run: |
+          uv --version
+          uv lock --check
+          uv sync --locked --python ${{ matrix.python-version }}
+      - name: Verify interpreter inside uv environment
+        run: |
+          uv run python -c "import sys; assert sys.version_info[:2] == tuple(map(int, '${{ matrix.python-version }}'.split('.'))), sys.version"
+          uv run python --version
+      - name: Ruff check
+        run: uv run ruff check .
+      - name: Ruff format
+        run: uv run ruff format --check .
+      - name: mypy strict (all first-party modules)
+        run: uv run mypy --strict src/terse
+      - name: Bridge fixtures (Bun required, never skipped)
+        run: uv run pytest tests/test_opencode_bridge.py -v
+      - name: Tests with coverage
+        run: |
+          uv run pytest --cov=terse --cov-branch --cov-report=term-missing -q
+          echo "Note: tests requiring host bwrap/opencode/agy runtimes skip on stock runners (UNPROVEN on CI runner)."
+      - name: Dependency audit
+        run: uv run pip-audit
+      - name: Build distributions (normalized SOURCE_DATE_EPOCH)
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+          uv build
+          sha256sum dist/* > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+      - name: Verify package inventory and rebuild from sdist
+        run: |
+          uv run python -c "
+          import tarfile, zipfile
+          whl = next(iter(__import__('pathlib').Path('dist').glob('*.whl')))
+          sdist = next(iter(__import__('pathlib').Path('dist').glob('*.tar.gz')))
+          with zipfile.ZipFile(whl) as z:
+              names = set(z.namelist())
+              assert 'terse/_bridges/opencode/index.ts' in names, names
+              assert any(n.endswith('/licenses/LICENSE') or n.endswith('LICENSE') for n in names), names
+          with tarfile.open(sdist, 'r:gz') as t:
+              snames = t.getnames()
+              assert any(n.endswith('/LICENSE') for n in snames), snames
+              assert all(not n.endswith('.zip') for n in snames), snames
+          "
+          uv build --wheel dist/terse-*.tar.gz --out-dir /tmp/terse-sdist-wheel
+          ls -la /tmp/terse-sdist-wheel
+      - name: Installed-wheel smoke (script and module)
+        run: |
+          uv venv /tmp/terse-smoke --python ${{ matrix.python-version }}
+          uv pip install --python /tmp/terse-smoke/bin/python dist/terse-*.whl
+          /tmp/terse-smoke/bin/python -c "import sys; assert sys.version_info[:2] == tuple(map(int, '${{ matrix.python-version }}'.split('.'))), sys.version"
+          /tmp/terse-smoke/bin/terse --version
+          /tmp/terse-smoke/bin/python -m terse --help >/dev/null
+          mkdir -p /tmp/terse-smoke-ws
+          printf "def hello():\n    return 1\n" > /tmp/terse-smoke-ws/app.py
+          /tmp/terse-smoke/bin/terse index --workspace /tmp/terse-smoke-ws --json >/dev/null
+          /tmp/terse-smoke/bin/terse status --workspace /tmp/terse-smoke-ws --json
+          rm -rf /tmp/terse-smoke /tmp/terse-smoke-ws /tmp/terse-sdist-wheel

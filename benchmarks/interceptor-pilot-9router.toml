@@ -1,0 +1,106 @@
+# Terse request-interceptor matched evaluation against the local 9router gateway.
+#
+# This is a separate provider profile. It does not replace or extend the
+# OpenCode provider validation preserved in interceptor-pilot.toml, and its
+# evidence cannot be used to claim OpenCode compatibility.
+#
+# Baseline: observation-only interceptor. Treatment: the same interceptor with
+# optimization enabled. Both arms share provider, model, harness version,
+# recovery-tool exposure, workload, isolation and accounting boundary. No
+# independent tool plugin is installed, so the effect is attributable to the
+# request interceptor.
+#
+# No live model calls are made unless the operator explicitly authorizes them
+# with TERSE_LIVE_EVAL=1. Because the sandbox shares the host network, live
+# execution also requires TERSE_ACCEPT_SHARED_NETWORK=1. The gateway credential
+# is supplied by NINE_ROUTER_API_KEY and is never stored here.
+
+kind = "terse-empirical-pilot"
+status = "ready-not-authorized"
+scope = "pilot"
+
+[harness]
+name = "opencode"
+# Installed harness verified on this host. Token semantics for this version
+# are evidence-gated by the evaluator, not assumed from a version string.
+version_pin = "v2.5.1"
+format = "json"
+model = "9router/nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+[interceptor]
+mode = "request"
+# 9router runs locally and exposes an OpenAI-compatible surface. The exact
+# path and access are confirmed only by an authorized smoke test.
+upstream_url = "http://localhost:20128/v1/chat/completions"
+recovery_surface = "mcp"
+provider_id = "9router"
+model_id = "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+# The sandbox has a fresh HOME, so the evaluator defines this provider in the
+# project config and passes only this credential variable across the boundary.
+provider_env = "NINE_ROUTER_API_KEY"
+# Pin sampling for a paired comparison; both arms get the same value.
+temperature = 0.0
+# Separately authorized provider smoke evidence must exist and pass before
+# this pilot may start. The evaluator only consumes it; it never creates it.
+provider_smoke = "benchmarks/results/provider-smoke-9router.json"
+# The experiment attributes its effect to the request interceptor alone.
+independent_tool_plugin = false
+
+[design]
+# Six trials per task after the three-trial pilot showed large between-run
+# variance; this is a planned larger paired sample (18 pairs / 36 runs),
+# not a qualification.
+trials_per_task = 6
+seed = 20261210
+tasks = [
+  "explore-components",   # small outputs: correct observation-only bypass
+  "investigate-failure",  # tool-output reduction
+  "recover-evidence",     # tool-output reduction + recovery
+]
+pairs = "matched"
+
+[environment]
+cache_policy = "fresh-workspace"
+workspace = "fresh temp dir per run"
+global_config = "not mounted into the sandbox; a fresh HOME is used"
+oracle_fixtures = "snapshotted outside the sandbox; /tmp is private"
+isolation = "bubblewrap"
+network = "shared"
+
+[accounting]
+require_complete_usage = true
+require_verified_token_semantics = true
+require_matched_pairs = true
+require_oracle_intact = true
+require_configuration_equivalence = true
+
+[budgets]
+timeout_s = 280
+max_trials = 36
+# Soft between-run threshold, not a hard provider-side cap. For this interceptor
+# pilot it sums provider-reported interceptor consumption only; harness usage
+# stays a separate diagnostic and is never added to it.
+max_total_tokens = 2_000_000
+max_wall_seconds = 7_200
+
+[artifacts]
+out = "benchmarks/results/interceptor-pilot-9router.json"
+persist_raw_records = true
+persist_schedule = true
+persist_uncertainty = true
+persist_token_semantics = true
+
+[commands]
+dry_run = "uv run python benchmarks/eval_paired.py --dry-run --pilot benchmarks/interceptor-pilot-9router.toml"
+readiness = "uv run python benchmarks/eval_paired.py --readiness-report --pilot benchmarks/interceptor-pilot-9router.toml --out benchmarks/results/interceptor-pilot-9router-readiness.json"
+live = "TERSE_LIVE_EVAL=1 TERSE_ACCEPT_SHARED_NETWORK=1 TERSE_EVAL_PASSTHROUGH_ENV=NINE_ROUTER_API_KEY uv run python benchmarks/eval_paired.py --pilot benchmarks/interceptor-pilot-9router.toml"
+
+[stop_rules]
+abort_on = [
+  "correctness_regression",
+  "per_workload_regression",
+  "optimization_not_exercised",
+  "configuration_mismatch",
+  "unverified_token_semantics",
+  "accounting_unavailable",
+]

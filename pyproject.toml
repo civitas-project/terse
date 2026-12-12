@@ -1,0 +1,126 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "terse"
+version = "0.1.0a1"
+description = "Local-first token reducer for coding agents with exact output recovery"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Dzulkifli Anwar" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
+dependencies = [
+    "httpx2>=2.18,<3",
+    "mcp>=2.0,<3",
+    "starlette>=1.10,<2",
+    "uvicorn>=0.56,<1",
+]
+
+[project.urls]
+Homepage = "https://codeberg.org/dzul-x64/terse"
+Repository = "https://codeberg.org/dzul-x64/terse"
+Mirror = "https://github.com/dzul-x64/terse"
+Issues = "https://codeberg.org/dzul-x64/terse/issues"
+Changelog = "https://codeberg.org/dzul-x64/terse/src/branch/main/CHANGELOG.md"
+Security = "https://github.com/dzul-x64/terse/security"
+
+[project.scripts]
+terse = "terse.cli:main"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.100",
+    "mutmut>=3.10.0",
+    "mypy>=1.11",
+    "pip-audit>=2.10.1",
+    "pyperf>=2.11.0",
+    "pytest>=8.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.6",
+]
+
+[tool.uv]
+required-version = ">=0.6"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/terse"]
+force-include = { "bridges/opencode/index.ts" = "terse/_bridges/opencode/index.ts" }
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/terse",
+    "bridges/opencode/index.ts",
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md",
+]
+
+# sdist keeps bridges/opencode/index.ts at the project root (VCS-tracked);
+# the wheel force-include above maps it into the package. Do not add an
+# sdist force-include: it would move the source path and break the
+# wheel-from-sdist build.
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["error::DeprecationWarning"]
+markers = [
+    "sandbox: tests requiring host bubblewrap and external harness runtimes",
+    "live_harness: tests validating external harness CLIs (agy/opencode)",
+    "slow: property or stateful stress suites",
+]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+
+[tool.mutmut]
+# Targeted only (directive Phase 3): authorization, sufficiency/budget
+# admission, and evidence-filter gates in the pure core. Not exhaustive.
+source_paths = ["src"]
+only_mutate = [
+    "src/terse/core/information.py",
+    "src/terse/core/context.py",
+    "src/terse/core/optimization.py",
+]
+pytest_add_cli_args_test_selection = [
+    "tests/test_core_information.py",
+    "tests/test_core_context.py",
+    "tests/test_core_optimization.py",
+    "tests/test_stabilization.py",
+    "tests/test_information_branches.py",
+    "tests/test_residual_b02_b03.py",
+    "tests/test_residual_b04.py",
+    "tests/test_residual_b08.py",
+]
+also_copy = ["benchmarks", "bridges"]
+
+[tool.coverage.run]
+source = ["terse"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

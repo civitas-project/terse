@@ -1,0 +1,95 @@
+# Terse request-interceptor matched evaluation (small, reproducible).
+#
+# Baseline: observation-only interceptor. Treatment: the same interceptor with
+# optimization enabled. Both arms share provider, model, harness version,
+# recovery-tool exposure, workload, isolation and accounting boundary. No
+# independent tool plugin is installed, so the effect is attributable to the
+# request interceptor.
+#
+# No live model calls are made unless the operator explicitly authorizes them
+# with TERSE_LIVE_EVAL=1. Because network egress is shared, live execution also
+# requires TERSE_ACCEPT_SHARED_NETWORK=1. Provider credentials are supplied by
+# the environment (OPENCODE_API_KEY) and are never stored here.
+
+kind = "terse-empirical-pilot"
+status = "ready-not-authorized"
+scope = "pilot"
+
+[harness]
+name = "opencode"
+# Installed harness verified on this host. Token semantics for this version
+# are evidence-gated by the evaluator, not assumed from a version string.
+version_pin = "v2.5.1"
+format = "json"
+model = "opencode/subq-savant-1.4-free"
+
+[interceptor]
+mode = "request"
+# Catalog-backed OpenAI-compatible base for the "opencode" provider
+# (https://opencode.ai/inference/openai/v1) plus the Chat Completions path.
+# The exact path and access are confirmed only by an authorized smoke test.
+upstream_url = "https://opencode.ai/inference/openai/v1/chat/completions"
+recovery_surface = "mcp"
+provider_id = "opencode"
+model_id = "subq-savant-1.4-free"
+# Separately authorized provider smoke evidence must exist and pass before
+# this pilot may start. The evaluator only consumes it; it never creates it.
+provider_smoke = "benchmarks/results/provider-smoke.json"
+# The experiment attributes its effect to the request interceptor alone.
+independent_tool_plugin = false
+
+[design]
+trials_per_task = 3
+seed = 20261210
+tasks = [
+  "explore-components",   # small outputs: correct observation-only bypass
+  "investigate-failure",  # tool-output reduction
+  "recover-evidence",     # tool-output reduction + recovery
+]
+pairs = "matched"
+
+[environment]
+cache_policy = "fresh-workspace"
+workspace = "fresh temp dir per run"
+global_config = "not mounted into the sandbox; a fresh HOME is used"
+oracle_fixtures = "snapshotted outside the sandbox; /tmp is private"
+isolation = "bubblewrap"
+network = "shared"
+
+[accounting]
+require_complete_usage = true
+require_verified_token_semantics = true
+require_matched_pairs = true
+require_oracle_intact = true
+require_configuration_equivalence = true
+
+[budgets]
+timeout_s = 280
+max_trials = 36
+# Soft between-run threshold, not a hard provider-side cap. For this interceptor
+# pilot it sums provider-reported interceptor consumption only; harness usage
+# stays a separate diagnostic and is never added to it.
+max_total_tokens = 2_000_000
+max_wall_seconds = 7_200
+
+[artifacts]
+out = "benchmarks/results/interceptor-pilot.json"
+persist_raw_records = true
+persist_schedule = true
+persist_uncertainty = true
+persist_token_semantics = true
+
+[commands]
+dry_run = "uv run python benchmarks/eval_paired.py --dry-run --pilot benchmarks/interceptor-pilot.toml"
+readiness = "uv run python benchmarks/eval_paired.py --readiness-report --pilot benchmarks/interceptor-pilot.toml --out benchmarks/results/interceptor-pilot-readiness.json"
+live = "TERSE_LIVE_EVAL=1 TERSE_ACCEPT_SHARED_NETWORK=1 TERSE_EVAL_PASSTHROUGH_ENV=OPENCODE_API_KEY uv run python benchmarks/eval_paired.py --pilot benchmarks/interceptor-pilot.toml"
+
+[stop_rules]
+abort_on = [
+  "correctness_regression",
+  "per_workload_regression",
+  "optimization_not_exercised",
+  "configuration_mismatch",
+  "unverified_token_semantics",
+  "accounting_unavailable",
+]

@@ -1,0 +1,14 @@
+{
+  "kind": "live-pilot-matched-pair-n1",
+  "model": "opencode/tinsel-alpha-free",
+  "task": "run pytest -v (61 tests, 5755-byte output), report first line of tool output",
+  "date": "2026-12-08",
+  "native_total_tokens": 11789,
+  "asep_total_tokens": 11896,
+  "saving": -0.009076257528204179,
+  "coverage": {
+    "native": 1.0,
+    "asep": 1.0
+  },
+  "conclusion": "n=1 pilot only: no demonstrable reduction (+0.9% for ASEP arm, within provider-reporting ambiguity for this free-model proxy). Inconclusive; AC-14 remains EXPERIMENTAL/off. Transform correctness itself was verified separately (model-visible asep-filtered header + exact blob recovery)."
+}
