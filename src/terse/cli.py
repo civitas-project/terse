@@ -310,6 +310,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_workspace(p)
     p = sub.add_parser("checkpoint-text")
     _add_workspace(p)
+    p = sub.add_parser("worker")
+    _add_workspace(p)
+    p.add_argument("--idle-timeout-seconds", type=float, default=None, help=argparse.SUPPRESS)
     p = sub.add_parser("hook")
     p.add_argument(
         "--harness", required=True, choices=["claude-code", "codex", "antigravity", "agy"]
@@ -774,6 +777,23 @@ def _cmd_filter_output(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_worker(args: argparse.Namespace) -> int:
+    from terse.core.worker_protocol import IDLE_TIMEOUT_S
+    from terse.worker import run_worker
+
+    return run_worker(
+        Path(args.workspace),
+        stdin_fd=sys.stdin.buffer.fileno(),
+        stdout_fd=sys.stdout.buffer.fileno(),
+        stderr_fd=sys.stderr.buffer.fileno(),
+        idle_timeout_s=(
+            IDLE_TIMEOUT_S
+            if args.idle_timeout_seconds is None
+            else float(args.idle_timeout_seconds)
+        ),
+    )
+
+
 def _cmd_checkpoint_text(args: argparse.Namespace) -> int:
     payload = _read_stdin_json()
     workspace = str(payload.get("workspace") or args.workspace)
@@ -919,6 +939,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_intercept(args)
         if args.command == "filter-output":
             return _cmd_filter_output(args)
+        if args.command == "worker":
+            return _cmd_worker(args)
         if args.command == "checkpoint-text":
             return _cmd_checkpoint_text(args)
         if args.command == "hook":

@@ -1,0 +1,515 @@
+{
+  "version": 1,
+  "stream_cases": [
+    {
+      "name": "multiple_frames_one_chunk",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":1,\"type\":\"ready\"}\n{\"v\":1,\"type\":\"bye\",\"id\":\"g1-2\"}\n"
+      ],
+      "frames": [
+        {
+          "v": 1,
+          "type": "ready"
+        },
+        {
+          "v": 1,
+          "type": "bye",
+          "id": "g1-2"
+        }
+      ],
+      "error": null,
+      "eof": false
+    },
+    {
+      "name": "fragmented_frame",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":",
+        "1,\"typ",
+        "e\":\"ready\"}\n"
+      ],
+      "frames": [
+        {
+          "v": 1,
+          "type": "ready"
+        }
+      ],
+      "error": null,
+      "eof": false
+    },
+    {
+      "name": "unicode_split_between_chunks",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\": 1, \"type\": \"ready\"",
+        ",",
+        " \"note\": \"é\"}\n"
+      ],
+      "frames": [
+        {
+          "v": 1,
+          "type": "ready",
+          "note": "é"
+        }
+      ],
+      "error": null,
+      "eof": false
+    },
+    {
+      "name": "escaped_lf_inside_string",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":1,\"type\":\"ready\",\"note\":\"line1\\nline2\"}\n"
+      ],
+      "frames": [
+        {
+          "v": 1,
+          "type": "ready",
+          "note": "line1\nline2"
+        }
+      ],
+      "error": null,
+      "eof": false
+    },
+    {
+      "name": "crlf_input",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":1,\"type\":\"ready\"}\r\n"
+      ],
+      "frames": [
+        {
+          "v": 1,
+          "type": "ready"
+        }
+      ],
+      "error": null,
+      "eof": false
+    },
+    {
+      "name": "eof_between_frames",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":1,\"type\":\"ready\"}\n"
+      ],
+      "frames": [
+        {
+          "v": 1,
+          "type": "ready"
+        }
+      ],
+      "error": null,
+      "eof": true
+    },
+    {
+      "name": "eof_within_frame",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":1,"
+      ],
+      "frames": [],
+      "error": "eof_within_frame",
+      "eof": true
+    },
+    {
+      "name": "oversized_without_lf",
+      "kind": "stream",
+      "chunks": [],
+      "frames": [],
+      "error": "frame_too_large",
+      "eof": false,
+      "special": "oversized_without_lf"
+    },
+    {
+      "name": "blank_frame",
+      "kind": "stream",
+      "chunks": [
+        "\n"
+      ],
+      "frames": [],
+      "error": "blank_frame",
+      "eof": false
+    },
+    {
+      "name": "cr_only_blank",
+      "kind": "stream",
+      "chunks": [
+        "\r\n"
+      ],
+      "frames": [],
+      "error": "blank_frame",
+      "eof": false
+    },
+    {
+      "name": "bom",
+      "kind": "stream",
+      "chunks": [
+        {
+          "hex": "efbbbf7b2276223a317d0a"
+        }
+      ],
+      "frames": [],
+      "error": "bom",
+      "eof": false
+    },
+    {
+      "name": "invalid_utf8",
+      "kind": "stream",
+      "chunks": [
+        {
+          "hex": "7b2276223a312c2278223a22ff227d0a"
+        }
+      ],
+      "frames": [],
+      "error": "invalid_utf8",
+      "eof": false
+    },
+    {
+      "name": "duplicate_keys",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":1,\"v\":2}\n"
+      ],
+      "frames": [],
+      "error": "duplicate_key",
+      "eof": false
+    },
+    {
+      "name": "non_finite_number",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":NaN}\n"
+      ],
+      "frames": [],
+      "error": "non_finite_number",
+      "eof": false
+    },
+    {
+      "name": "trailing_data",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":1} {}\n"
+      ],
+      "frames": [],
+      "error": "malformed_json",
+      "eof": false
+    },
+    {
+      "name": "not_an_object",
+      "kind": "stream",
+      "chunks": [
+        "[1,2]\n"
+      ],
+      "frames": [],
+      "error": "not_an_object",
+      "eof": false
+    },
+    {
+      "name": "lone_surrogate",
+      "kind": "stream",
+      "chunks": [
+        "{\"x\":\"\\ud800\"}\n"
+      ],
+      "frames": [],
+      "error": "invalid_unicode",
+      "eof": false
+    },
+    {
+      "name": "frame_then_error",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":1,\"type\":\"ready\"}\n\n"
+      ],
+      "frames": [
+        {
+          "v": 1,
+          "type": "ready"
+        }
+      ],
+      "error": "blank_frame",
+      "eof": false
+    }
+  ],
+  "reply_cases": [
+    {
+      "name": "valid_pass",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-1",
+        "action": "pass"
+      },
+      "expected_id": "g1-1",
+      "ok": true,
+      "error": null
+    },
+    {
+      "name": "valid_transform",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-1",
+        "action": "transform",
+        "output": "terse-filtered: x\n[exact original retained: ref=blob:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]",
+        "recover_ref": "blob:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected_id": "g1-1",
+      "ok": true,
+      "error": null
+    },
+    {
+      "name": "missing_id",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "action": "pass"
+      },
+      "expected_id": "g1-1",
+      "ok": false,
+      "error": "bad_response"
+    },
+    {
+      "name": "late_response",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-2",
+        "action": "pass"
+      },
+      "expected_id": "g1-1",
+      "ok": false,
+      "error": "late_response"
+    },
+    {
+      "name": "wrong_version",
+      "kind": "reply",
+      "frame": {
+        "v": 2,
+        "type": "response",
+        "id": "g1-1",
+        "action": "pass"
+      },
+      "expected_id": "g1-1",
+      "ok": false,
+      "error": "invalid_version"
+    },
+    {
+      "name": "unknown_action",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-1",
+        "action": "maybe"
+      },
+      "expected_id": "g1-1",
+      "ok": false,
+      "error": "bad_response"
+    },
+    {
+      "name": "transform_without_ref",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-1",
+        "action": "transform",
+        "output": "terse-filtered: x\n[exact original retained: ref=blob:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]"
+      },
+      "expected_id": "g1-1",
+      "ok": false,
+      "error": "bad_response"
+    },
+    {
+      "name": "transform_ref_not_in_output",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-1",
+        "action": "transform",
+        "output": "terse-filtered: no handle",
+        "recover_ref": "blob:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected_id": "g1-1",
+      "ok": false,
+      "error": "bad_response"
+    },
+    {
+      "name": "pass_with_output",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-1",
+        "action": "pass",
+        "output": "x"
+      },
+      "expected_id": "g1-1",
+      "ok": false,
+      "error": "bad_response"
+    },
+    {
+      "name": "valid_error_action",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-1",
+        "action": "error",
+        "error": "internal_error"
+      },
+      "expected_id": "g1-1",
+      "ok": true,
+      "error": null
+    },
+    {
+      "name": "error_action_raw_text",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-1",
+        "action": "error",
+        "error": "Traceback: secret content"
+      },
+      "expected_id": "g1-1",
+      "ok": false,
+      "error": "bad_response"
+    },
+    {
+      "name": "extra_field",
+      "kind": "reply",
+      "frame": {
+        "v": 1,
+        "type": "response",
+        "id": "g1-1",
+        "action": "pass",
+        "payload": {
+          "x": 1
+        }
+      },
+      "expected_id": "g1-1",
+      "ok": false,
+      "error": "bad_response"
+    }
+  ],
+  "inbound_cases": [
+    {
+      "name": "valid_request",
+      "kind": "inbound",
+      "frame": {
+        "v": 1,
+        "type": "request",
+        "id": "g1-1",
+        "op": "filter",
+        "payload": {
+          "tool": "bash",
+          "output": "x",
+          "status": "success",
+          "exit_code": 0,
+          "snapshot_original": true
+        }
+      },
+      "message_kind": "request",
+      "error": null,
+      "op": "filter",
+      "payload": null
+    },
+    {
+      "name": "workspace_override",
+      "kind": "inbound",
+      "frame": {
+        "v": 1,
+        "type": "request",
+        "id": "g1-1",
+        "op": "filter",
+        "payload": {
+          "tool": "bash",
+          "output": "x",
+          "workspace": "/elsewhere"
+        }
+      },
+      "message_kind": null,
+      "error": "bad_request",
+      "op": null,
+      "payload": null
+    },
+    {
+      "name": "unknown_type",
+      "kind": "inbound",
+      "frame": {
+        "v": 1,
+        "type": "mystery",
+        "id": "g1-1"
+      },
+      "message_kind": null,
+      "error": "unknown_type",
+      "op": null,
+      "payload": null
+    },
+    {
+      "name": "missing_id",
+      "kind": "inbound",
+      "frame": {
+        "v": 1,
+        "type": "request",
+        "op": "filter",
+        "payload": {}
+      },
+      "message_kind": null,
+      "error": "bad_request",
+      "op": null,
+      "payload": null
+    },
+    {
+      "name": "unknown_version",
+      "kind": "inbound",
+      "frame": {
+        "v": 2,
+        "type": "request",
+        "id": "g1-1",
+        "op": "filter",
+        "payload": {}
+      },
+      "message_kind": null,
+      "error": "invalid_version",
+      "op": null,
+      "payload": null
+    },
+    {
+      "name": "valid_shutdown",
+      "kind": "inbound",
+      "frame": {
+        "v": 1,
+        "type": "shutdown",
+        "id": "g1-2"
+      },
+      "message_kind": "shutdown",
+      "error": null,
+      "op": null,
+      "payload": null
+    },
+    {
+      "name": "extra_top_field",
+      "kind": "inbound",
+      "frame": {
+        "v": 1,
+        "type": "request",
+        "id": "g1-1",
+        "op": "filter",
+        "payload": {},
+        "x": 1
+      },
+      "message_kind": null,
+      "error": "bad_request",
+      "op": null,
+      "payload": null
+    }
+  ]
+}
