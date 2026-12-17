@@ -7,6 +7,7 @@ languages stay explicit; unresolved imports/calls remain unresolved.
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -39,14 +40,12 @@ class ParseResult:
 
 def _line_offsets(data: bytes) -> list[int]:
     offsets = [0]
-    for index, byte in enumerate(data):
-        if byte == 0x0A:  # \n
-            offsets.append(index + 1)
+    offsets.extend(match.end() for match in re.finditer(b"\n", data))
     return offsets
 
 
-def _pos(offsets: list[int], lineno: int, col: int) -> int:
-    return offsets[lineno - 1] + col
+def _pos(offsets: list[int], lineno: int, col: int, *, first_line_shift: int = 0) -> int:
+    return offsets[lineno - 1] + col + (first_line_shift if lineno == 1 else 0)
 
 
 def expected_parser_version(relpath: str, encoding: str) -> str:
@@ -62,17 +61,29 @@ def _signature_end_line(text: str, lines: list[str], start_line: int) -> int:
     Tokenizes only from ``start_line`` onward so complexity stays O(lines)
     rather than O(symbols * lines). Falls back to the heuristic if tokenization fails.
     """
-    import io
     import tokenize
 
     _ = text
     tail_slice = lines[start_line - 1 :]
     if not tail_slice:
         return start_line
+    position = 0
+
+    def readline() -> str:
+        # Lazily reproduce "\n".join(tail_slice) for tokenize: newline between
+        # lines, none after the last. Tokenization stops at the signature
+        # colon, so the rest of the file is never copied or scanned.
+        nonlocal position
+        if position >= len(tail_slice):
+            return ""
+        line = tail_slice[position]
+        position += 1
+        return line + ("\n" if position < len(tail_slice) else "")
+
     try:
         depth = 0
         seen_def = False
-        for tok in tokenize.generate_tokens(io.StringIO("\n".join(tail_slice)).readline):
+        for tok in tokenize.generate_tokens(readline):
             if not seen_def:
                 if tok.type == tokenize.NAME and tok.string in ("def", "class", "async"):
                     seen_def = True
@@ -111,6 +122,12 @@ def parse_python(*, relpath: str, ref_id: str, version_digest: str, data: bytes)
             parser_name="lexical",
             diagnostics=("unsupported: non-UTF-8 Python source, lexical fallback",),
         )
+    # A UTF-8 BOM is legal Python but ast.parse rejects it as a non-printable
+    # character. Strip it for parsing and shift first-line byte positions back.
+    bom_bytes = 0
+    if text.startswith("\ufeff"):
+        text = text[1:]
+        bom_bytes = len("\ufeff".encode("utf-8"))
     try:
         tree = ast.parse(text, filename=relpath)
     except SyntaxError as exc:
@@ -121,7 +138,9 @@ def parse_python(*, relpath: str, ref_id: str, version_digest: str, data: bytes)
         )
 
     offsets = _line_offsets(data)
-    lines = text.splitlines()
+    # \n-based lines, matching _line_offsets: str.splitlines() also splits on
+    # \x0c, \x85, \u2028... and would desynchronize line numbers from offsets.
+    lines = text.split("\n")
     symbols: list[SymbolRecord] = []
     relations: list[Relation] = []
     module_id = f"{ref_id}:<module>"
@@ -131,10 +150,10 @@ def parse_python(*, relpath: str, ref_id: str, version_digest: str, data: bytes)
         qualified: str,
         kind: str,
     ) -> SymbolRecord:
-        start = _pos(offsets, node.lineno, node.col_offset)
+        start = _pos(offsets, node.lineno, node.col_offset, first_line_shift=bom_bytes)
         end_line = node.end_lineno or node.lineno
         end_col = node.end_col_offset or 0
-        end = _pos(offsets, end_line, end_col)
+        end = _pos(offsets, end_line, end_col, first_line_shift=bom_bytes)
         span = SourceSpan(
             ref_id=ref_id,
             version_digest=version_digest,
@@ -144,12 +163,15 @@ def parse_python(*, relpath: str, ref_id: str, version_digest: str, data: bytes)
             line_end=end_line,
         )
         sig_end_line = _signature_end_line(text, lines, node.lineno)
-        sig_end = offsets[sig_end_line] - 1 if sig_end_line < len(offsets) else len(data)
         if sig_end_line == end_line:
             sig_end = end
         else:
             # end of signature line, excluding the newline
-            sig_end = offsets[sig_end_line - 1] + len(lines[sig_end_line - 1].encode("utf-8"))
+            sig_end = (
+                offsets[sig_end_line - 1]
+                + len(lines[sig_end_line - 1].encode("utf-8"))
+                + (bom_bytes if sig_end_line == 1 else 0)
+            )
         signature = SourceSpan(
             ref_id=ref_id,
             version_digest=version_digest,
@@ -212,6 +234,12 @@ def parse_python(*, relpath: str, ref_id: str, version_digest: str, data: bytes)
                 for child in ast.iter_child_nodes(node):
                     if isinstance(child, ast.stmt):
                         visit([child], prefix, in_class)
+                    elif isinstance(child, ast.ExceptHandler):
+                        # except handlers are not statements: recurse manually
+                        visit(child.body, prefix, in_class)
+                    elif isinstance(child, ast.match_case):
+                        # match cases are not statements either
+                        visit(child.body, prefix, in_class)
 
     visit(tree.body, "", in_class=False)
 

@@ -167,8 +167,14 @@ def render_table(
     legacy_text: str,
     max_rows: int = MAX_TABLE_ROWS,
     max_cells: int = MAX_TABLE_CELLS,
+    overhead_text: str = "",
 ) -> RenderDecision:
-    """Header-once CSV for typed homogeneous rows from a known producer."""
+    """Header-once CSV for typed homogeneous rows from a known producer.
+
+    ``overhead_text`` is fixed text the caller must emit alongside the table
+    (for example a section header); it is charged to the candidate so a table
+    that only wins before the overhead is correctly rejected as no-gain.
+    """
     if len(rows) > max_rows or len(rows) * len(columns) > max_cells:
         return _legacy(legacy_text, "table_over_bounds")
     rendered = _csv_table(columns, rows)
@@ -177,7 +183,7 @@ def render_table(
     text, _header = rendered
     if not _bounded(text):
         return _legacy(legacy_text, "table_over_bounds")
-    tokens = _estimate(text)
+    tokens = _estimate(overhead_text + text)
     if tokens >= _estimate(legacy_text):
         return _legacy(legacy_text, "no_gain")
     return RenderDecision(

@@ -37,7 +37,7 @@ import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -245,6 +245,18 @@ class _OptimizeOutcome:
     sent_input_digest: str = ""
 
 
+def _prune_session_state(
+    state: SessionCompactionState | None, live_slot_ids: set[str] | frozenset[str]
+) -> SessionCompactionState | None:
+    """Drop committed entries the harness can never resend (sliding window)."""
+    if state is None:
+        return None
+    kept = tuple(entry for entry in state.committed_slots if entry[0] in live_slot_ids)
+    if len(kept) == len(state.committed_slots):
+        return state
+    return replace(state, committed_slots=kept)
+
+
 def _response_id_from_body(protocol: ProtocolKind, body: bytes) -> str | None:
     if protocol != "responses":
         return None
@@ -314,18 +326,19 @@ class SseUsageObserver:
         self._anthropic_usage: dict[str, object] = {}
         self._response_id: str | None = None
         self._terminal = False
-        self._stopped = False
+        self._dropped_lines = 0
 
     def feed(self, chunk: bytes) -> None:
-        if self._stopped:
-            return
         self._buffer += chunk
         while b"\n" in self._buffer:
             line, self._buffer = self._buffer.split(b"\n", 1)
             self._observe(line)
         if len(self._buffer) > self._max_line_bytes:
-            self._stopped = True
+            # Drop only this oversized partial line and keep observing: a
+            # later terminal event must still be recognized, and state stays
+            # bounded. Bytes on the wire are always forwarded regardless.
             self._buffer = b""
+            self._dropped_lines += 1
 
     def finish(self) -> None:
         if self._buffer:
@@ -356,7 +369,13 @@ class SseUsageObserver:
             usage = parsed.get("usage")
             if isinstance(usage, Mapping):
                 self._usage = usage
-            if parsed.get("type") == "response.completed":
+            if parsed.get("type") in (
+                "response.completed",
+                "response.incomplete",
+                "response.failed",
+            ):
+                # A truncated or failed response is still a terminal event:
+                # treat it as such and keep whatever usage it reported.
                 self._terminal = True
                 resp = parsed.get("response")
                 if isinstance(resp, Mapping) and isinstance(resp.get("usage"), Mapping):
@@ -550,7 +569,7 @@ async def verify_recovery_boundary(service: TerseService, *, surface: str) -> Re
             probe,
             ref_id="interceptor-probe",
             relpath="<interceptor-probe>",
-            expires_at=time.time() + 60.0,
+            expires_at=time.time() + 600.0,
         )
     except Exception as exc:  # noqa: BLE001 - unknown capability preserves original
         return RecoveryBoundary(
@@ -577,13 +596,16 @@ async def verify_recovery_boundary(service: TerseService, *, surface: str) -> Re
             else:
                 detail = str(payload.get("status") if payload else "invalid_cli_output")
         elif surface == "mcp":
-            payload = await _mcp_recover(service.root, ref)
+            try:
+                payload = await asyncio.wait_for(_mcp_recover(service.root, ref), timeout=60.0)
+            except TimeoutError:
+                payload = None
+                detail = "probe_timeout"
             verified = _recovery_payload_matches(payload, probe)
-            detail = (
-                "ok"
-                if verified
-                else str(payload.get("status") if payload else "invalid_mcp_output")
-            )
+            if verified:
+                detail = "ok"
+            elif detail != "probe_timeout":
+                detail = str(payload.get("status") if payload else "invalid_mcp_output")
     except Exception as exc:  # noqa: BLE001 - unknown capability preserves original
         verified, detail = False, f"probe_failed:{type(exc).__name__}"
     return RecoveryBoundary(
@@ -608,6 +630,7 @@ class RequestInterceptor:
         self._transport = transport
         self._service = service
         self._optimize_lock = asyncio.Lock()
+        self._recovery_probe_lock = asyncio.Lock()
         self._recovery_boundary: RecoveryBoundary | None = None
         self._sessions: dict[str, SessionCompactionState] = {}
         self._recorded_pass_slots: dict[str, set[str]] = {}
@@ -701,21 +724,31 @@ class RequestInterceptor:
             sent_input_digest = ""
             forward_body = body
             if self.config.optimize and parsed is not None:
-                outcome = await self._optimize(parsed, body, timing)
-                forward_body = outcome.body
-                optimized = outcome.optimized
-                bypassed = outcome.bypassed
-                epoch_triggered = outcome.epoch_triggered
-                deferred_savings_tokens = outcome.deferred_savings_tokens
-                schema_bytes_saved = outcome.schema_bytes_saved
-                grounding_injected = outcome.grounding_injected
-                tools_pruned = outcome.tools_pruned
-                system_bytes_saved = outcome.system_bytes_saved
-                cache_breakpoints_added = outcome.cache_breakpoints_added
-                stateful_delta_used = outcome.stateful_delta_used
-                session_key = outcome.session_key
-                sent_input_count = outcome.sent_input_count
-                sent_input_digest = outcome.sent_input_digest
+                try:
+                    outcome = await self._optimize(parsed, body, timing)
+                except Exception as exc:  # noqa: BLE001 - optimization must fail open
+                    # Fail-Open Safety: an unexpected optimization failure (for
+                    # example a payload with an unencodable lone surrogate) must
+                    # never drop a request that could be forwarded untouched.
+                    LOG.warning(
+                        "request optimization failed; forwarding original (%s)",
+                        type(exc).__name__,
+                    )
+                else:
+                    forward_body = outcome.body
+                    optimized = outcome.optimized
+                    bypassed = outcome.bypassed
+                    epoch_triggered = outcome.epoch_triggered
+                    deferred_savings_tokens = outcome.deferred_savings_tokens
+                    schema_bytes_saved = outcome.schema_bytes_saved
+                    grounding_injected = outcome.grounding_injected
+                    tools_pruned = outcome.tools_pruned
+                    system_bytes_saved = outcome.system_bytes_saved
+                    cache_breakpoints_added = outcome.cache_breakpoints_added
+                    stateful_delta_used = outcome.stateful_delta_used
+                    session_key = outcome.session_key
+                    sent_input_count = outcome.sent_input_count
+                    sent_input_digest = outcome.sent_input_digest
             original_request_bytes = exact_bytes(body)
             try:
                 if stream:
@@ -1141,7 +1174,10 @@ class RequestInterceptor:
         if self._recovery_boundary is not None:
             return self._recovery_boundary.verified
         surface = self.config.recovery_surface or "unknown"
-        async with self._optimize_lock:
+        # A dedicated lock: the probe can run subprocesses/MCP sessions for
+        # tens of seconds and must not block filtering or grounding of other
+        # requests on the shared optimize lock.
+        async with self._recovery_probe_lock:
             if self._recovery_boundary is None:
                 try:
                     boundary = await verify_recovery_boundary(
@@ -1192,6 +1228,14 @@ class RequestInterceptor:
         classification_started = time.monotonic()
         conversation = decode_request(protocol, payload)
         session_state = self._sessions.get(conversation.session_key)
+        live_slot_ids = {res.slot_id for res in conversation.tool_results}
+        pruned_state = _prune_session_state(session_state, live_slot_ids)
+        if pruned_state is not session_state:
+            if pruned_state is None:
+                self._sessions.pop(conversation.session_key, None)
+            else:
+                self._sessions[conversation.session_key] = pruned_state
+        session_state = pruned_state
         policy = CompilationPolicy(
             epoch_watermark_tokens=self.config.epoch_watermark_tokens,
             search_emission_min_bytes=1536 if active else 4096,
@@ -1777,16 +1821,19 @@ class RequestInterceptor:
         if cur is None:
             return
         if status_code is not None and status_code >= 400 and stateful_delta_used:
-            self._sessions[session_key] = SessionCompactionState(
-                committed_frontier=cur.committed_frontier,
-                committed_slots=cur.committed_slots,
-                grounded_user=cur.grounded_user,
-                grounded_files=cur.grounded_files,
-                kept_tool_names=cur.kept_tool_names,
-                last_response_id=None,
-                last_sent_input_count=0,
-                last_sent_input_digest="",
-                stateful_disabled=True,
+            self._remember_session(
+                session_key,
+                SessionCompactionState(
+                    committed_frontier=cur.committed_frontier,
+                    committed_slots=cur.committed_slots,
+                    grounded_user=cur.grounded_user,
+                    grounded_files=cur.grounded_files,
+                    kept_tool_names=cur.kept_tool_names,
+                    last_response_id=None,
+                    last_sent_input_count=0,
+                    last_sent_input_digest="",
+                    stateful_disabled=True,
+                ),
             )
             return
         if (
@@ -1796,20 +1843,26 @@ class RequestInterceptor:
             and sent_input_count > 0
             and not cur.stateful_disabled
         ):
-            self._sessions[session_key] = SessionCompactionState(
-                committed_frontier=cur.committed_frontier,
-                committed_slots=cur.committed_slots,
-                grounded_user=cur.grounded_user,
-                grounded_files=cur.grounded_files,
-                kept_tool_names=cur.kept_tool_names,
-                last_response_id=response_id,
-                last_sent_input_count=sent_input_count,
-                last_sent_input_digest=sent_input_digest,
-                stateful_disabled=False,
+            self._remember_session(
+                session_key,
+                SessionCompactionState(
+                    committed_frontier=cur.committed_frontier,
+                    committed_slots=cur.committed_slots,
+                    grounded_user=cur.grounded_user,
+                    grounded_files=cur.grounded_files,
+                    kept_tool_names=cur.kept_tool_names,
+                    last_response_id=response_id,
+                    last_sent_input_count=sent_input_count,
+                    last_sent_input_digest=sent_input_digest,
+                    stateful_disabled=False,
+                ),
             )
 
     def _remember_session(self, session_key: str, state: SessionCompactionState) -> None:
-        if session_key not in self._sessions and len(self._sessions) >= MAX_TRACKED_SESSIONS:
+        if session_key in self._sessions:
+            # Refresh recency: dict order is the LRU order.
+            del self._sessions[session_key]
+        elif len(self._sessions) >= MAX_TRACKED_SESSIONS:
             oldest = next(iter(self._sessions))
             del self._sessions[oldest]
             self._recorded_pass_slots.pop(oldest, None)

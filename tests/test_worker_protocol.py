@@ -105,6 +105,13 @@ def test_splitter_buffer_never_exceeds_bound() -> None:
     assert len(splitter.buffer) <= MAX_FRAME_BYTES + 1
 
 
+def test_parse_frame_rejects_extreme_nesting_without_recursion_error() -> None:
+    line = b'{"v": 1, "pad": ' + b"[" * 5000 + b"]" * 5000 + b"}"
+    with pytest.raises(ProtocolError) as excinfo:
+        parse_frame(line)
+    assert excinfo.value.code == "nesting_too_deep"
+
+
 def test_encode_frame_is_bounded() -> None:
     assert encode_frame(make_ready()) == b'{"v":1,"type":"ready"}\n'
     with pytest.raises(ProtocolError):

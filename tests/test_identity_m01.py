@@ -298,6 +298,23 @@ def test_committed_stub_is_not_a_duplicate_anchor() -> None:
     assert duplicates == []
 
 
+def test_committed_stub_cannot_supersede_visible_read() -> None:
+    # msg:4 is already a stub in the model's context: it must not be the reason
+    # msg:2 (still fully visible) is stubbed too.
+    conv = _two_reads({"file_path": "a.py"}, {"file_path": "a.py"})
+    stub = "terse-filtered: earlier stub\n" + "z" * 200
+    state = SessionCompactionState(
+        committed_slots=(("msg:4", hashlib.sha256(OUT.encode()).hexdigest(), stub),)
+    )
+    plan = plan_compilation(
+        conv,
+        policy=CompilationPolicy(epoch_watermark_tokens=0),
+        state=state,
+    )
+    by_slot = {a.slot_id: a.mode for a in plan.actions}
+    assert by_slot.get("msg:2") != "supersession"
+
+
 # -- 2b. Grounding hash is a whole-file hash: never applied to partial reads --
 
 

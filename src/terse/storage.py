@@ -312,22 +312,39 @@ class WorkspaceStore:
 
     def ensure_schema(self) -> None:
         with self._connect() as conn:
-            conn.executescript(SCHEMA)
-            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            try:
+                row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            except sqlite3.OperationalError:
+                row = None  # fresh database: the schema does not exist yet
             if row is None:
+                conn.executescript(SCHEMA)
                 conn.execute(
-                    "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
+                    "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
                     (str(SCHEMA_VERSION),),
                 )
-            elif int(row[0]) == 1:
-                self._migrate_v1_to_v2(conn)
-                self._migrate_v2_to_v3(conn)
-            elif int(row[0]) == 2:
-                self._migrate_v2_to_v3(conn)
-            elif int(row[0]) != SCHEMA_VERSION:
-                raise CorruptStoreError(
-                    f"unsupported schema_version {row[0]} (expected {SCHEMA_VERSION})"
-                )
+            else:
+                try:
+                    version = int(row[0])
+                except (TypeError, ValueError):
+                    raise CorruptStoreError(
+                        f"unsupported schema_version {row[0]!r} (expected {SCHEMA_VERSION})"
+                    ) from None
+                if version == SCHEMA_VERSION:
+                    # Fast path: the current schema is already installed. This
+                    # runs on every store operation, so the DDL script (14
+                    # CREATE IF NOT EXISTS statements) is skipped.
+                    pass
+                elif version in (1, 2):
+                    # Older stores may lack newer tables: recreate the current
+                    # schema before migrating them.
+                    conn.executescript(SCHEMA)
+                    if version == 1:
+                        self._migrate_v1_to_v2(conn)
+                    self._migrate_v2_to_v3(conn)
+                else:
+                    raise CorruptStoreError(
+                        f"unsupported schema_version {row[0]} (expected {SCHEMA_VERSION})"
+                    )
             conn.commit()
         if self._fts_ok is None:
             self._probe_fts()
@@ -370,11 +387,18 @@ class WorkspaceStore:
         " USING fts5(relpath UNINDEXED, ref_id UNINDEXED, body,"
         " tokenize='trigram case_sensitive 0')"
     )
+    # The coverage table is owned by the FTS subsystem: it is recreated with
+    # the FTS table so a legacy/partial store cannot leave search unbackfillable.
+    _FTS_COVERAGE_CREATE = (
+        "CREATE TABLE IF NOT EXISTS fts_coverage ("
+        "ref_id TEXT PRIMARY KEY, version_digest TEXT NOT NULL, generation INTEGER NOT NULL)"
+    )
 
     def _probe_fts(self) -> None:
         try:
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                conn.execute(self._FTS_COVERAGE_CREATE)
                 row = conn.execute("SELECT sql FROM sqlite_master WHERE name='file_fts'").fetchone()
                 if row is None:
                     conn.execute(self._FTS_CREATE.format(name="file_fts"))
@@ -414,7 +438,12 @@ class WorkspaceStore:
         return row[0] if row else default
 
     def generation(self) -> int:
-        return int(self._meta_get_conn("generation", "0"))
+        self.ensure_schema()
+        raw = self._meta_get_conn("generation", "0")
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise CorruptStoreError(f"corrupt generation value: {raw!r}") from None
 
     def _meta_get_conn(self, key: str, default: str) -> str:
         with self._connect() as conn:
@@ -426,6 +455,25 @@ class WorkspaceStore:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM sources ORDER BY relpath").fetchall()
         return {row["relpath"]: self._row_source(row) for row in rows}
+
+    def sources_with_generation(self) -> tuple[int, dict[str, SourceRow]]:
+        """Generation and sources from one coherent read (no symbols/relations)."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            try:
+                generation = int(self._meta_get(conn, "generation", "0"))
+                rows = conn.execute("SELECT * FROM sources ORDER BY relpath").fetchall()
+                return generation, {row["relpath"]: self._row_source(row) for row in rows}
+            finally:
+                conn.rollback()
+
+    def source_by_ref_id(self, ref_id: str) -> SourceRow | None:
+        """One source identity by ref, without materializing the snapshot."""
+        self.ensure_schema()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM sources WHERE ref_id=?", (ref_id,)).fetchone()
+        return self._row_source(row) if row is not None else None
 
     @staticmethod
     def _row_source(row: sqlite3.Row) -> SourceRow:
@@ -589,8 +637,14 @@ class WorkspaceStore:
         self.ensure_schema()
         with self._connect() as conn:
             conn.execute("BEGIN")
-            generation = int(self._meta_get(conn, "generation", "0"))
-            sources = [self._row_source(r) for r in conn.execute("SELECT * FROM sources")]
+            raw_generation = self._meta_get(conn, "generation", "0")
+            try:
+                generation = int(raw_generation)
+            except (TypeError, ValueError):
+                raise CorruptStoreError(f"corrupt generation value: {raw_generation!r}") from None
+            sources = [
+                self._row_source(r) for r in conn.execute("SELECT * FROM sources ORDER BY relpath")
+            ]
             symbols: list[SymbolRecord] = []
             for r in conn.execute("SELECT * FROM symbols ORDER BY ref_id, span_start"):
                 span = SourceSpan(
@@ -969,7 +1023,7 @@ class WorkspaceStore:
         try:
             fd = os.open(
                 digest,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
                 dir_fd=sub_fd,
             )
             with os.fdopen(fd, "rb") as handle:
@@ -1335,6 +1389,7 @@ class WorkspaceStore:
         subdirectories, so a planted symlink cannot redirect deletion outside
         the workspace. Deletion is dirfd-relative throughout.
         """
+        self._fts_ok = None  # the FTS tables are gone with the database
         state = self.db_path.parent
         anchor, parts = self._anchor_parts()
         if parts:
@@ -1359,9 +1414,9 @@ class WorkspaceStore:
             finally:
                 os.close(parent_fd)
             return
-        # Custom db_path outside the workspace: the state dir is the anchor
-        # itself; open it O_NOFOLLOW and clear contents, then rmdir by path
-        # only after re-verifying it is a real directory.
+        # Custom db_path outside the workspace: the state dir is shared with
+        # unrelated files, so only Terse-owned artifacts are removed,
+        # dirfd-relatively, and the anchor itself is never removed.
         try:
             state_fd = os.open(state, self._DIR_FLAGS)
         except FileNotFoundError:
@@ -1369,9 +1424,26 @@ class WorkspaceStore:
         except OSError as exc:
             raise CorruptStoreError(f"symlinked state directory refused: {state}") from exc
         try:
-            self._clear_dir_contents(state_fd)
+            try:
+                blobs_fd = self._open_subdir(state_fd, "blobs", create=False)
+            except FileNotFoundError:
+                blobs_fd = None
+            except OSError:
+                blobs_fd = None  # tampered blobs entry: never followed
+            if blobs_fd is not None:
+                try:
+                    self._clear_dir_contents(blobs_fd)
+                finally:
+                    os.close(blobs_fd)
+                with suppress(OSError):
+                    os.rmdir("blobs", dir_fd=state_fd)
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                name = self.db_path.name + suffix
+                try:
+                    st = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat_module.S_ISREG(st.st_mode):
+                    os.unlink(name, dir_fd=state_fd)
         finally:
             os.close(state_fd)
-        if state.is_symlink():
-            raise CorruptStoreError(f"symlinked state directory refused: {state}")
-        state.rmdir()

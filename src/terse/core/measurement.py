@@ -431,13 +431,18 @@ def anthropic_provider_usage(
     )
 
 
-def usage_from_body(body: bytes) -> Mapping[str, object] | None:
-    """Provider usage from a JSON response body, if the body reports one."""
+def _parsed_json_object(body: bytes) -> Mapping[str, object] | None:
     try:
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return None
-    if not isinstance(parsed, Mapping):
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def usage_from_body(body: bytes) -> Mapping[str, object] | None:
+    """Provider usage from a JSON response body, if the body reports one."""
+    parsed = _parsed_json_object(body)
+    if parsed is None:
         return None
     usage = parsed.get("usage")
     return usage if isinstance(usage, Mapping) else None
@@ -445,19 +450,17 @@ def usage_from_body(body: bytes) -> Mapping[str, object] | None:
 
 def usage_from_protocol_body(protocol: str, body: bytes) -> Mapping[str, object] | None:
     """Protocol-aware provider usage extraction from a JSON response body."""
-    usage = usage_from_body(body)
-    if usage is not None:
+    parsed = _parsed_json_object(body)
+    if parsed is None:
+        return None
+    usage = parsed.get("usage")
+    if isinstance(usage, Mapping):
         return usage
     if protocol == "responses":
-        try:
-            parsed = json.loads(body)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return None
-        if isinstance(parsed, Mapping):
-            resp = _mapping_or_none(parsed.get("response"))
-            if resp is not None:
-                nested = resp.get("usage")
-                return nested if isinstance(nested, Mapping) else None
+        resp = _mapping_or_none(parsed.get("response"))
+        if resp is not None:
+            nested = resp.get("usage")
+            return nested if isinstance(nested, Mapping) else None
     return None
 
 

@@ -170,6 +170,13 @@ def test_expand_dependencies_cycles_and_bounds() -> None:
     assert bounded.unresolved == ("missing",) or "missing" in bounded.unresolved
 
 
+def test_expand_dependencies_zero_hops_is_not_truncation() -> None:
+    # No expansion was requested: the frontier is not a coverage loss.
+    result = expand_dependencies({"a": ("b",), "b": ()}, seeds=("a",), max_hops=0)
+    assert result.visited == ("a",)
+    assert result.truncated is False
+
+
 @given(
     st.dictionaries(
         st.text(alphabet="abcd", min_size=1, max_size=2),

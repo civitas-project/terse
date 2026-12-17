@@ -312,7 +312,9 @@ def _bridge_source() -> bytes:
 def _hook_command(module_args: list[str]) -> dict[str, Any]:
     return {
         "type": "command",
-        "command": "python3",
+        # The hook must run in the environment where terse is actually
+        # installed; a bare "python3" from PATH often cannot import it.
+        "command": sys.executable,
         "args": ["-m", "terse", *module_args],
         "timeout": 5,
     }
@@ -900,6 +902,29 @@ def _install_json(workspace: Path, harness: str, *, dry_run: bool, force: bool) 
         return result
     if not changed:
         result.changed = []
+        # Hooks may already be installed while the ownership manifest was
+        # deleted: recreate it, otherwise a later uninstall refuses forever.
+        if not dry_run and existed and _load_manifest(workspace, harness) is None:
+            current = _contained_read(workspace, rel)
+            if current is not None:
+                path = _save_manifest(
+                    workspace,
+                    harness,
+                    {
+                        "version": 1,
+                        "harness": harness,
+                        "modified_files": [
+                            {
+                                "path": rel,
+                                "sha256_after": _sha(current),
+                                "backup": None,
+                                "created": False,
+                                "owned_entry": entry,
+                            }
+                        ],
+                    },
+                )
+                result.manifest = path.relative_to(workspace).as_posix()
         return result
     result.changed = [rel]
     if dry_run:

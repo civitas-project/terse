@@ -982,3 +982,69 @@ def test_sensitive_tool_output_is_never_transformed(tmp_path: Path) -> None:
     raw = json.dumps(_request_payload(sensitive)).encode()
     _run(_post(app, raw))
     assert captured[0].content == raw
+
+
+# -- fail-open and session-state hygiene -------------------------------------
+def test_lone_surrogate_request_is_forwarded_untouched(tmp_path: Path) -> None:
+    captured: list[httpx2.Request] = []
+    app, _ = _app(tmp_path, _capturing_handler(captured), optimize=True)
+    raw = b'{"model":"m","messages":[{"role":"user","content":"\\ud800"}]}'
+    status, _, _ = _run(_post(app, raw))
+    assert status == 200
+    assert captured[0].content == raw
+
+
+def test_session_state_is_pruned_to_live_slots() -> None:
+    from terse.core.interception import SessionCompactionState
+    from terse.interceptor import _prune_session_state
+
+    state = SessionCompactionState(
+        committed_slots=(("msg:1", "a" * 16, "stub-a"), ("msg:99", "b" * 16, "stub-b"))
+    )
+    pruned = _prune_session_state(state, {"msg:1"})
+    assert [entry[0] for entry in pruned.committed_slots] == ["msg:1"]
+    assert _prune_session_state(None, {"msg:1"}) is None
+
+
+def test_remember_session_evicts_least_recently_used() -> None:
+    from terse.core.interception import SessionCompactionState
+    from terse.interceptor import MAX_TRACKED_SESSIONS
+
+    interceptor = RequestInterceptor(
+        InterceptorConfig(upstream_url="https://upstream.test/v1/chat/completions")
+    )
+    for i in range(MAX_TRACKED_SESSIONS):
+        interceptor._remember_session(f"s{i}", SessionCompactionState())
+    interceptor._remember_session("s0", SessionCompactionState())  # refresh s0
+    interceptor._remember_session("new", SessionCompactionState())
+    assert "s0" in interceptor._sessions
+    assert "s1" not in interceptor._sessions
+
+
+def test_recovery_probe_does_not_hold_the_optimize_lock(tmp_path: Path, monkeypatch) -> None:
+    import terse.interceptor as interceptor_mod
+    from terse.interceptor import RecoveryBoundary
+
+    interceptor = RequestInterceptor(
+        InterceptorConfig(
+            upstream_url="https://upstream.test/v1/chat/completions", workspace=tmp_path
+        )
+    )
+    release = asyncio.Event()
+
+    async def fake_probe(service, *, surface):
+        await release.wait()
+        return RecoveryBoundary(surface=surface, workspace_id="w", verified=True, detail="ok")
+
+    monkeypatch.setattr(interceptor_mod, "verify_recovery_boundary", fake_probe)
+
+    async def scenario() -> tuple[bool, bool]:
+        probe = asyncio.create_task(interceptor._recovery_ready())
+        await asyncio.sleep(0)  # let the probe start and take its lock
+        optimize_lock_free = not interceptor._optimize_lock.locked()
+        release.set()
+        return await probe, optimize_lock_free
+
+    ready, optimize_lock_free = _run(scenario())
+    assert ready is True
+    assert optimize_lock_free is True

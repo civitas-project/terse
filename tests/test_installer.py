@@ -213,3 +213,26 @@ def test_opencode_bridge_from_built_wheel(tmp_path) -> None:
     removed = terse("uninstall", "--harness", "opencode", "--workspace", str(project), "--json")
     assert removed.returncode == 0
     assert not bridge.exists()
+
+
+def test_installed_hook_uses_the_running_interpreter(tmp_path) -> None:
+    import sys
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    install_harness(ws, "claude-code")
+    config = read_json(ws / ".claude" / "settings.json")
+    command = config["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+    assert command == sys.executable
+
+
+def test_reinstall_recreates_a_missing_manifest(tmp_path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    install_harness(ws, "claude-code")
+    manifest = ws / ".terse" / "install-manifest-claude-code.json"
+    assert manifest.exists()
+    manifest.unlink()
+    again = install_harness(ws, "claude-code")
+    assert again.changed == []
+    assert manifest.exists()

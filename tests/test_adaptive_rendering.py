@@ -91,6 +91,14 @@ def test_table_bounds() -> None:
     assert render_table(["a"], rows, legacy_text="y" * 5000, max_rows=4).mode == "legacy"
 
 
+def test_table_accounts_for_renderer_overhead() -> None:
+    rows = [("x",)]
+    legacy = "y" * 20
+    assert render_table(["a"], rows, legacy_text=legacy).mode == "adaptive"
+    overhead = "omitted rows (ref,relpath,reason):\n"
+    assert render_table(["a"], rows, legacy_text=legacy, overhead_text=overhead).mode == "legacy"
+
+
 # -- Verbatim spans: never normalized ----------------------------------------
 
 
@@ -221,3 +229,24 @@ def test_render_text_adaptive_omitted_table() -> None:
         assert item.relpath in adaptive_text
         assert item.reason in adaptive_text
     assert len(adaptive_text.encode()) < len(legacy_text.encode())
+
+
+def test_render_text_skips_table_when_header_costs_more_than_it_saves() -> None:
+    from terse.core.context import ContextBundle, OmittedRef, Sufficiency, render_text
+
+    omitted = (
+        OmittedRef(ref_id="r1", relpath="a.py", reason="budget"),
+        OmittedRef(ref_id="r2", relpath="b.py", reason="budget"),
+    )
+    bundle = ContextBundle(
+        workspace_id="ws",
+        generation=1,
+        sufficiency=Sufficiency.PARTIAL,
+        items=(),
+        omitted=omitted,
+        unknown=(),
+    )
+    adaptive_text = render_text(bundle, adaptive=True)
+    assert "omitted rows" not in adaptive_text
+    for item in omitted:
+        assert f"omitted: ref={item.ref_id} relpath={item.relpath}" in adaptive_text

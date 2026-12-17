@@ -557,6 +557,18 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     return 3 if has_conflict else 0
 
 
+def _as_int(value: object) -> int:
+    """Tolerant numeric field from an arbitrary JSONL record (0 when unusable)."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float, str)):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
 def _percentile(sorted_vals: list[int], pct: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -611,17 +623,20 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         _emit(payload, as_json=args.json, text=f"stats: 0 valid records in {record_path}\n")
         return 0
 
-    req_bytes = sum(int(r.get("request_bytes") or 0) for r in records)
+    req_bytes = sum(_as_int(r.get("request_bytes")) for r in records)
     orig_bytes = sum(
-        int(r.get("original_request_bytes") or r.get("request_bytes") or 0) for r in records
+        _as_int(r.get("original_request_bytes"))
+        if r.get("original_request_bytes") is not None
+        else _as_int(r.get("request_bytes"))
+        for r in records
     )
     bytes_saved = orig_bytes - req_bytes
     bytes_saved_pct = round((bytes_saved / orig_bytes) * 100.0, 2) if orig_bytes > 0 else 0.0
-    opt_msgs = sum(int(r.get("optimized_messages") or 0) for r in records)
-    byp_msgs = sum(int(r.get("bypassed_messages") or 0) for r in records)
-    schema_saved = sum(int(r.get("schema_bytes_saved") or 0) for r in records)
-    sys_saved = sum(int(r.get("system_bytes_saved") or 0) for r in records)
-    tools_pruned = sum(int(r.get("tools_pruned") or 0) for r in records)
+    opt_msgs = sum(_as_int(r.get("optimized_messages")) for r in records)
+    byp_msgs = sum(_as_int(r.get("bypassed_messages")) for r in records)
+    schema_saved = sum(_as_int(r.get("schema_bytes_saved")) for r in records)
+    sys_saved = sum(_as_int(r.get("system_bytes_saved")) for r in records)
+    tools_pruned = sum(_as_int(r.get("tools_pruned")) for r in records)
     epochs = sum(1 for r in records if r.get("epoch_triggered"))
     groundings = sum(1 for r in records if r.get("grounding_injected"))
     opt_reqs = sum(
@@ -644,10 +659,10 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         pu = r.get("provider_usage")
         if isinstance(pu, dict):
             usage_reqs += 1
-            in_tok += int(pu.get("input_tokens") or 0)
-            cached_tok += int(pu.get("cached_input_tokens") or 0)
-            out_tok += int(pu.get("output_tokens") or 0)
-            total_tok += int(pu.get("total_tokens") or 0)
+            in_tok += _as_int(pu.get("input_tokens"))
+            cached_tok += _as_int(pu.get("cached_input_tokens"))
+            out_tok += _as_int(pu.get("output_tokens"))
+            total_tok += _as_int(pu.get("total_tokens"))
     cache_hit_ratio = round((cached_tok / in_tok) * 100.0, 2) if in_tok > 0 else None
 
     latencies = sorted(
@@ -748,7 +763,7 @@ def _cmd_checkpoint(args: argparse.Namespace) -> int:
         "objective": restored.objective,
         "stale_refs": svc.checkpoint_freshness(restored),
     }
-    _emit(payload, as_json=args.json, text=(svc.checkpoint_text() or "") + "\n")
+    _emit(payload, as_json=args.json, text=(svc.checkpoint_text(args.task_id) or "") + "\n")
     return 0
 
 
@@ -769,7 +784,20 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
 
 
 def _read_stdin_json(*, max_bytes: int = MAX_STDIN_BYTES) -> dict[str, Any]:
-    raw = sys.stdin.read(max_bytes + 1)
+    # Read the byte stream when available: a harness can send non-UTF-8 bytes
+    # and a text-mode read would raise UnicodeDecodeError before any fallback.
+    buffer = getattr(sys.stdin, "buffer", None)
+    try:
+        if buffer is not None:
+            raw_bytes = buffer.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                LOG.warning("stdin payload exceeded %d byte bound; falling back", max_bytes)
+                return {}
+            raw = raw_bytes.decode("utf-8", errors="replace")
+        else:
+            raw = sys.stdin.read(max_bytes + 1)
+    except (OSError, ValueError):
+        return {}
     if len(raw) > max_bytes:
         LOG.warning("stdin payload exceeded %d byte bound; falling back", max_bytes)
         return {}
@@ -777,7 +805,7 @@ def _read_stdin_json(*, max_bytes: int = MAX_STDIN_BYTES) -> dict[str, Any]:
         return {}
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 

@@ -126,3 +126,66 @@ def test_read_stable_raises_when_always_changing(tmp_path) -> None:
 
     with pytest.raises(UnstableFileError):
         read_stable_bytes(target, _after_read=mutate_always)
+
+
+def test_stat_reused_file_still_respects_max_file_bytes(tmp_path) -> None:
+    from terse.discovery import KnownStat
+
+    target = tmp_path / "big.py"
+    target.write_text("x" * 5000)
+    st = target.stat()
+    known = {
+        "big.py": KnownStat(
+            key=(st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
+            digest="d" * 64,
+            encoding="utf-8",
+        )
+    }
+    result = discover(
+        tmp_path,
+        authorization_policy_for(tmp_path),
+        max_file_bytes=1024,
+        known=known,
+    )
+    assert "big.py" not in relpaths(result)
+    assert any(s.relpath == "big.py" and s.reason == "too-large" for s in result.skipped)
+
+
+def test_file_grown_after_listing_cannot_exceed_total_bound(tmp_path) -> None:
+    target = tmp_path / "a.py"
+    target.write_text("x" * 10)
+
+    def grow(paths) -> None:
+        target.write_text("y" * 5000)
+
+    result = discover(
+        tmp_path,
+        authorization_policy_for(tmp_path),
+        max_total_bytes=1000,
+        _after_listing=grow,
+    )
+    assert relpaths(result) == []
+    assert result.complete is False
+
+
+def test_fifo_never_blocks_a_contained_read(tmp_path) -> None:
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    os.mkfifo(tmp_path / "pipe.py")
+    code = (
+        "from pathlib import Path\n"
+        "from terse.discovery import read_contained_bytes\n"
+        f"try:\n    read_contained_bytes(Path({str(tmp_path)!r}), 'pipe.py')\n"
+        "except OSError:\n    print('refused')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+    )
+    assert proc.stdout.strip() == "refused", proc.stderr[-500:]

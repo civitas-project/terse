@@ -116,3 +116,70 @@ def test_install_opencode_dry_run_then_real(tmp_path) -> None:
     removed = run_cli("uninstall", "--harness", "opencode", "--workspace", str(ws), "--json")
     assert removed.returncode == 0
     assert not bridge.exists()
+
+
+def test_checkpoint_restore_text_matches_requested_task(tmp_path) -> None:
+    ws = make_ws(tmp_path)
+    first = run_cli(
+        "checkpoint",
+        "save",
+        "--workspace",
+        str(ws),
+        "--task-id",
+        "A",
+        "--objective",
+        "task-A-objective",
+    )
+    assert first.returncode == 0, first.stderr
+    second = run_cli(
+        "checkpoint",
+        "save",
+        "--workspace",
+        str(ws),
+        "--task-id",
+        "B",
+        "--objective",
+        "task-B-objective",
+    )
+    assert second.returncode == 0, second.stderr
+    restore = run_cli("checkpoint", "restore", "--workspace", str(ws), "--task-id", "A")
+    assert restore.returncode == 0
+    assert "task-A-objective" in restore.stdout
+    assert "task-B-objective" not in restore.stdout
+
+
+def test_stats_survives_malformed_record_fields(tmp_path) -> None:
+    ws = make_ws(tmp_path)
+    record = ws / ".terse" / "intercept.jsonl"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(
+        json.dumps({"request_bytes": "abc", "provider_usage": {"input_tokens": "x"}})
+        + "\n"
+        + json.dumps({"request_bytes": 10, "original_request_bytes": 20})
+        + "\n"
+    )
+    run = run_cli("stats", "--workspace", str(ws), "--json")
+    assert run.returncode == 0, run.stderr
+    payload = json.loads(run.stdout)
+    assert payload["requests"] == 2
+    assert payload["request_bytes"] == 10
+
+
+def test_read_stdin_json_survives_invalid_utf8(monkeypatch) -> None:
+    import io
+
+    from terse.cli import _read_stdin_json
+
+    fake = io.TextIOWrapper(io.BytesIO(b'\xff\xfe{"x": 1}'), encoding="utf-8")
+    monkeypatch.setattr("sys.stdin", fake)
+    assert _read_stdin_json() == {}
+
+
+def test_read_stdin_json_uses_binary_buffer(monkeypatch) -> None:
+    import io
+
+    from terse.cli import _read_stdin_json
+
+    fake = io.TextIOWrapper(io.BytesIO(b'{"a": 1}'), encoding="utf-8")
+    monkeypatch.setattr("sys.stdin", fake)
+    assert _read_stdin_json() == {"a": 1}

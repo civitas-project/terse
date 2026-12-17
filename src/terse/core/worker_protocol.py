@@ -124,10 +124,12 @@ def parse_frame(line: bytes) -> dict[str, Any]:
         raise ProtocolError("malformed_json") from None
     if not isinstance(value, dict):
         raise ProtocolError("not_an_object")
-    if not _unicode_ok(value):
-        raise ProtocolError("invalid_unicode")
+    # The depth bound must run before any unbounded recursive walk
+    # (_unicode_ok): a deeply nested frame is rejected, never a RecursionError.
     if not _depth_ok(value):
         raise ProtocolError("nesting_too_deep")
+    if not _unicode_ok(value):
+        raise ProtocolError("invalid_unicode")
     return value
 
 

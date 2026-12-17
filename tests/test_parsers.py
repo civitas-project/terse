@@ -85,3 +85,28 @@ def test_unsupported_language_lexical_fallback() -> None:
     assert result.symbols == ()
     assert result.parser_name == "lexical"
     assert any("unsupported" in d for d in result.diagnostics)
+
+
+def test_form_feed_inside_signature_keeps_exact_span() -> None:
+    data = b"def f(a,\x0cb):\n    return 1\n"
+    result = parse(data, name="ff.py")
+    fn = [s for s in result.symbols if s.qualified_name == "f"][0]
+    assert fn.signature_span is not None
+    assert data[fn.signature_span.start : fn.signature_span.end] == b"def f(a,\x0cb):"
+
+
+def test_utf8_bom_python_source_still_parses() -> None:
+    data = b"\xef\xbb\xbfdef f():\n    return 1\n"
+    result = parse(data, name="bom.py")
+    fn = [s for s in result.symbols if s.qualified_name == "f"][0]
+    assert data[fn.span.start : fn.span.end] == b"def f():\n    return 1"
+
+
+def test_symbols_inside_except_and_match_are_indexed() -> None:
+    data = (
+        b"try:\n    pass\nexcept Exception:\n    def in_except():\n        return 1\n\n"
+        b"match 1:\n    case 1:\n        def in_case():\n            return 2\n"
+    )
+    result = parse(data, name="handlers.py")
+    names = {s.qualified_name for s in result.symbols}
+    assert {"in_except", "in_case"} <= names

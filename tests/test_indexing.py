@@ -90,3 +90,70 @@ def test_deterministic_generation_and_order(tmp_path) -> None:
     r2 = svc.index()
     assert r2.generation == r1.generation
     assert svc.status()["refs"] == status1["refs"]
+
+
+def test_race_to_non_utf8_recomputes_encoding(tmp_path) -> None:
+    ws = make_ws(tmp_path)
+    svc = TerseService(ws)
+
+    def mutate_once():
+        (ws / "a.py").write_bytes(b"def f():\n    return '\xff'\n")
+
+    svc.index(_before_publish=mutate_once)
+    _gen, sources, _symbols, _relations = svc.store.load_snapshot()
+    row = next(s for s in sources if s.relpath == "a.py")
+    assert row.encoding == "bytes"
+    assert (
+        row.version_digest == __import__("hashlib").sha256((ws / "a.py").read_bytes()).hexdigest()
+    )
+
+
+def test_recover_and_index_do_not_load_the_full_snapshot(tmp_path, monkeypatch) -> None:
+    from terse.storage import WorkspaceStore
+
+    ws = make_ws(tmp_path)
+    svc = TerseService(ws)
+    svc.index()
+    ref = svc.source_ref("a.py")
+    assert ref is not None
+
+    def forbidden(self):
+        raise AssertionError("full snapshot loaded on a hot single-source path")
+
+    monkeypatch.setattr(WorkspaceStore, "load_snapshot", forbidden)
+    recovered = svc.recover(ref.ref_id)
+    assert recovered.status == "ok"
+    assert recovered.data == (ws / "a.py").read_bytes()
+    assert svc.index().files >= 1
+    assert svc.source_ref("a.py") is not None
+    from terse.core.lifecycle import Checkpoint
+
+    checkpoint = Checkpoint(
+        task_id="t", seq=0, objective="o", changed_refs=((ref.ref_id, ref.version_digest),)
+    )
+    assert svc.checkpoint_freshness(checkpoint) == []
+
+
+def test_relocated_workspace_reparses_instead_of_reusing_empty_bytes(tmp_path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("def allocate(n):\n    return n\n")
+    TerseService(ws).index()
+    moved = tmp_path / "moved"
+    ws.rename(moved)
+    svc = TerseService(moved)
+    svc.index()
+    _gen, sources, symbols, _relations = svc.store.load_snapshot()
+    row = next(s for s in sources if s.relpath == "a.py")
+    assert (
+        row.version_digest
+        == __import__("hashlib").sha256((moved / "a.py").read_bytes()).hexdigest()
+    )
+    assert [s.qualified_name for s in symbols if s.ref_id == row.ref_id] == ["allocate"]
+
+
+def test_parser_diagnostics_reach_the_index_report(tmp_path) -> None:
+    ws = make_ws(tmp_path)
+    (ws / "broken.py").write_text("def broken(:\n")
+    report = TerseService(ws).index()
+    assert any("syntax-error" in d for d in report.diagnostics)

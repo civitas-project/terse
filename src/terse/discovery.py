@@ -102,7 +102,9 @@ def _stat_key(path: Path) -> tuple[int, int, int]:
 
 def _read_once_nofollow(path: Path) -> tuple[bytes, tuple[int, int, int]]:
     """Open without following a final-component symlink; return (bytes, key)."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    # O_NONBLOCK: a FIFO swapped in for a regular file must not block the open
+    # forever; fstat below rejects it as non-regular.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
@@ -162,7 +164,11 @@ def _open_contained(root: Path, relpath: str) -> tuple[int, int]:
             next_fd = os.open(part, flags_dir, dir_fd=fd)
             os.close(fd)
             fd = next_fd
-        file_fd = os.open(parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd)
+        file_fd = os.open(
+            parts[-1],
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=fd,
+        )
     except BaseException:
         os.close(fd)
         raise
@@ -410,6 +416,9 @@ def discover(
                 incomplete = True
                 continue
             if key_now == prior.key:
+                if key_now[1] > max_file_bytes:
+                    skipped.append(Skipped(relpath=relpath, reason="too-large"))
+                    continue
                 if total_bytes + key_now[1] > max_total_bytes:
                     skipped.append(Skipped(relpath=relpath, reason="limit"))
                     diagnostics.append(f"max_total_bytes={max_total_bytes} reached at {relpath}")
@@ -450,6 +459,12 @@ def discover(
             skipped.append(Skipped(relpath=relpath, reason="unreadable"))
             incomplete = True
             continue
+        if total_bytes + len(data) > max_total_bytes:
+            # The file grew between listing and the stable read.
+            skipped.append(Skipped(relpath=relpath, reason="limit"))
+            diagnostics.append(f"max_total_bytes={max_total_bytes} reached at {relpath}")
+            incomplete = True
+            break
         total_bytes += len(data)
         files.append(
             DiscoveredFile(

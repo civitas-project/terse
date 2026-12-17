@@ -134,8 +134,7 @@ def handle_codex(
     payload: dict[str, Any],
     service: TerseService | None = None,
 ) -> dict[str, Any]:
-    svc = _service_for(payload, service)
-    _ = svc
+    _ = payload, service
     if event == "SessionStart":
         # B09: automatic checkpoint injection disabled (see module docstring).
         return {}

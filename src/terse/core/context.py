@@ -341,13 +341,15 @@ def render_text(bundle: ContextBundle, *, adaptive: bool = False) -> str:
     if adaptive and bundle.omitted:
         from terse.core.rendering import render_table
 
+        header = "omitted rows (ref,relpath,reason):"
         decision = render_table(
             ["ref", "relpath", "reason"],
             [(o.ref_id, o.relpath, o.reason) for o in bundle.omitted],
             legacy_text="\n".join(omitted_legacy),
+            overhead_text=header + "\n",
         )
         if decision.mode == "adaptive":
-            lines.append("omitted rows (ref,relpath,reason):")
+            lines.append(header)
             lines.append(decision.text)
             rendered_omitted = True
     if not rendered_omitted:

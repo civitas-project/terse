@@ -6,6 +6,7 @@ surface shares the same authorization, freshness, and recovery policy.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -66,6 +67,7 @@ from terse.discovery import (
     DEFAULT_MAX_FILE_BYTES,
     KnownStat,
     Skipped,
+    detect_encoding,
     discover,
     read_contained_bytes,
 )
@@ -224,7 +226,7 @@ class TerseService:
     def _safe_record_usage(self, payload: dict[str, object]) -> None:
         try:
             self.store.record_usage(payload)
-        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+        except (OSError, sqlite3.Error, ValueError, TypeError, CorruptStoreError) as exc:
             self.usage_record_drop_count += 1
             LOG.debug("usage record dropped (%s)", type(exc).__name__)
 
@@ -256,8 +258,7 @@ class TerseService:
     ) -> IndexReport:
         from terse.storage import StaleGenerationError
 
-        generation, source_rows, _syms, _rels = self.store.load_snapshot()
-        existing = {row.relpath: row for row in source_rows}
+        generation, existing = self.store.sources_with_generation()
         known: dict[str, KnownStat] = {}
         if not self.snapshot_blobs:
             # Stat shortcut (A10): only rows whose recorded parser is still
@@ -267,6 +268,11 @@ class TerseService:
                 if row.stat_ino is None or row.stat_mtime_ns is None or row.stat_ctime_ns is None:
                     continue
                 if row.parser_version != expected_parser_version(rel, row.encoding):
+                    continue
+                if row.ref_id != make_ref_id(self.scope.workspace_id, rel):
+                    # The workspace identity changed (moved/copied tree): a
+                    # stat reuse would hand the parser empty bytes for a new
+                    # ref. Re-read instead.
                     continue
                 known[rel] = KnownStat(
                     key=(row.stat_ino, row.size, row.stat_mtime_ns, row.stat_ctime_ns),
@@ -291,7 +297,6 @@ class TerseService:
         base_generation = generation
 
         changed: list[ParsedSource] = []
-        bodies: dict[str, bytes] = {}
         reused = 0
         snapshots: list[tuple[bytes, str, str]] = []
         for found in discovery.files:
@@ -313,7 +318,7 @@ class TerseService:
                 version_digest=found.digest,
                 data=found.data,
             )
-            bodies[found.relpath] = found.data
+            diagnostics.extend(f"{found.relpath}: {d}" for d in parsed.diagnostics)
             changed.append(
                 ParsedSource(
                     ref_id=ref_id,
@@ -340,7 +345,7 @@ class TerseService:
         if changed:
             # Production reverify (IDX-3): never publish spans/digests for
             # bytes that already moved under us; reparse once, then fail.
-            changed, bodies = self._reverify(changed, bodies)
+            changed = self._reverify(changed)
 
         for data, ref_id, relpath in snapshots:
             self.store.put_blob(
@@ -372,12 +377,9 @@ class TerseService:
             complete=discovery.complete,
         )
 
-    def _reverify(
-        self, changed: list[ParsedSource], bodies: dict[str, bytes]
-    ) -> tuple[list[ParsedSource], dict[str, bytes]]:
+    def _reverify(self, changed: list[ParsedSource]) -> list[ParsedSource]:
         """Re-check digests before publication; reparse once if a source moved."""
         result: list[ParsedSource] = []
-        new_bodies = dict(bodies)
         for source in changed:
             try:
                 data, key = read_contained_bytes(self.root, source.relpath)
@@ -405,7 +407,6 @@ class TerseService:
                         body=source.body,
                     )
                 )
-                new_bodies[source.relpath] = data
                 continue
             parsed = self._parser_fn(
                 relpath=source.relpath,
@@ -413,7 +414,9 @@ class TerseService:
                 version_digest=digest,
                 data=data,
             )
-            encoding = source.encoding
+            # The bytes changed under us: the encoding discovered for the old
+            # bytes no longer describes them.
+            encoding = detect_encoding(data)
             try:
                 again, key2 = read_contained_bytes(self.root, source.relpath)
             except OSError as exc:
@@ -442,8 +445,7 @@ class TerseService:
                     body=data.decode("utf-8", errors="replace"),
                 )
             )
-            new_bodies[source.relpath] = data
-        return result, new_bodies
+        return result
 
     def _fts_backfill_missing(self) -> None:
         """Populate FTS rows whose identity/version coverage is missing (B04/C03).
@@ -502,6 +504,12 @@ class TerseService:
 
         candidates: dict[str, Candidate] = {}
         symbol_by_id = {s.symbol_id: s for s in symbols}
+        # Name indexes: anchor resolution must not scan every symbol per anchor.
+        by_qualified: dict[str, list[SymbolRecord]] = {}
+        by_short: dict[str, list[SymbolRecord]] = {}
+        for symbol in symbols:
+            by_qualified.setdefault(symbol.qualified_name, []).append(symbol)
+            by_short.setdefault(symbol.qualified_name.rsplit(".", 1)[-1], []).append(symbol)
         anchor_symbol_ids: list[str] = []
         anchors_matched = 0
         ambiguous_anchors: list[str] = []
@@ -523,12 +531,8 @@ class TerseService:
                 add_candidate(Candidate(anchor, src.relpath, src.relpath, "anchor"), None)
                 matched = True
                 unique = True
-            exact = [s for s in symbols if s.qualified_name == anchor]
-            short_pool = [
-                s
-                for s in symbols
-                if s.qualified_name.rsplit(".", 1)[-1] == anchor and s not in exact
-            ]
+            exact = by_qualified.get(anchor, [])
+            short_pool = [s for s in by_short.get(anchor, []) if s.qualified_name != anchor]
             pool = exact if exact else short_pool
             if len(pool) > 1:
                 # Ambiguous short-name/exact matches: several distinct
@@ -956,15 +960,20 @@ class TerseService:
             mod = stem.replace("/", ".")
             return mod[: -len(".__init__")] if mod.endswith(".__init__") else mod
 
+        imports_by_ref: dict[str, set[str]] = {}
+        module_suffix = ":<module>"
+        for relation in relations:
+            if relation.kind != "import" or not relation.from_id.endswith(module_suffix):
+                continue
+            name = relation.to_name.lstrip(".")
+            if not name:
+                continue
+            found = imports_by_ref.setdefault(relation.from_id[: -len(module_suffix)], set())
+            found.add(name)
+            found.add(name.rsplit(".", 1)[-1])
+
         def imports_of(ref_id: str) -> set[str]:
-            found: set[str] = set()
-            for rel in relations:
-                if rel.kind == "import" and rel.from_id == f"{ref_id}:<module>":
-                    name = rel.to_name.lstrip(".")
-                    if name:
-                        found.add(name)
-                        found.add(name.rsplit(".", 1)[-1])
-            return found
+            return imports_by_ref.get(ref_id, set())
 
         graph: dict[str, set[str]] = {s.symbol_id: set() for s in symbols}
         for relation in relations:
@@ -1010,7 +1019,9 @@ class TerseService:
         # deduplicates onto an earlier optional item upgrades its flag
         # instead of losing it (C02).
         seen_key_index: dict[tuple[str, str], int] = {}
-        symbols = list(symbol_by_id.values())
+        symbols_by_ref: dict[str, list[SymbolRecord]] = {}
+        for entry in symbol_by_id.values():
+            symbols_by_ref.setdefault(entry.ref_id, []).append(entry)
 
         def duplicate(key: tuple[str, str], is_mandatory: bool) -> bool:
             idx = seen_key_index.get(key)
@@ -1112,8 +1123,7 @@ class TerseService:
                     continue
                 outline = [
                     f"{s.kind} {s.qualified_name} lines {s.span.line_start}-{s.span.line_end}"
-                    for s in symbols
-                    if s.ref_id == source.ref_id
+                    for s in symbols_by_ref.get(source.ref_id, ())
                 ]
                 body = "\n".join(outline) if outline else source.relpath
                 items.append(
@@ -1257,10 +1267,6 @@ class TerseService:
     def _lexical_line_spans(
         source: SourceRow, data: bytes, query: str, tokens: list[str]
     ) -> list[SourceSpan]:
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            text = data.decode("utf-8", errors="replace")
         needles = [query.lower()] if query else []
         needles += [t for t in tokens if t not in needles]
         spans: list[SourceSpan] = []
@@ -1282,7 +1288,6 @@ class TerseService:
                 )
             offset += len(raw)
             line_no += 1
-        _ = text
         return spans
 
     # Recovery
@@ -1360,12 +1365,10 @@ class TerseService:
             return self._recover_blob(ref[5:], start=start, end=end)
         # Look up before re-indexing: a deleted source may still be recoverable
         # from an authorized retained snapshot at the expected version.
-        _, sources, _, _ = self.store.load_snapshot()
-        source = next((s for s in sources if s.ref_id == ref), None)
+        source = self.store.source_by_ref_id(ref)
         if source is None:
             self.index()
-            _, sources, _, _ = self.store.load_snapshot()
-            source = next((s for s in sources if s.ref_id == ref), None)
+            source = self.store.source_by_ref_id(ref)
         if source is None:
             if expected_version is not None:
                 blob_result = self._historical_or_status(
@@ -1387,7 +1390,7 @@ class TerseService:
             live_data, _key = read_contained_bytes(self.root, source.relpath)
             live_digest = content_digest(live_data)
         except OSError as exc:
-            if exc.errno == 40:  # ELOOP: symlink component refused (A06)
+            if exc.errno == errno.ELOOP:  # symlink component refused (A06)
                 return RecoverResult(
                     status="denied",
                     ref_id=ref,
@@ -1643,18 +1646,17 @@ class TerseService:
         return base
 
     def source_ref(self, relpath: str) -> SourceRef | None:
-        _, sources, _, _ = self.store.load_snapshot()
-        for source in sources:
-            if source.relpath == relpath:
-                return SourceRef(
-                    ref_id=source.ref_id,
-                    workspace_id=source.workspace_id,
-                    relpath=source.relpath,
-                    kind=source.kind,
-                    version_digest=source.version_digest,
-                    encoding=source.encoding,
-                )
-        return None
+        source = self.store.load_sources().get(relpath)
+        if source is None:
+            return None
+        return SourceRef(
+            ref_id=source.ref_id,
+            workspace_id=source.workspace_id,
+            relpath=source.relpath,
+            kind=source.kind,
+            version_digest=source.version_digest,
+            encoding=source.encoding,
+        )
 
     # Checkpoints
     def save_checkpoint(self, checkpoint: Checkpoint) -> int:
@@ -1671,8 +1673,7 @@ class TerseService:
     def checkpoint_freshness(self, checkpoint: Checkpoint) -> list[str]:
         """Refs whose recorded version no longer matches the live source."""
         stale: list[str] = []
-        _, sources, _, _ = self.store.load_snapshot()
-        digest_by_ref = {s.ref_id: s for s in sources}
+        digest_by_ref = {s.ref_id: s for s in self.store.load_sources().values()}
         for ref_id, recorded in checkpoint.changed_refs:
             source = digest_by_ref.get(ref_id)
             live: str | None = None
@@ -1901,7 +1902,10 @@ class TerseService:
         )
         if not file_paths:
             return None, ()
-        allowed_by_ref = {row.ref_id: row.relpath for row in sources if row.relpath in file_paths}
+        file_paths_set = set(file_paths)
+        allowed_by_ref = {
+            row.ref_id: row.relpath for row in sources if row.relpath in file_paths_set
+        }
         anchored_paths = {
             p
             for p in file_paths
@@ -2125,7 +2129,14 @@ class TerseService:
 
 def _range_span(ref_id: str, version: str, data: bytes, lo: int, hi: int) -> SourceSpan:
     line_start = data[:lo].count(b"\n") + 1
-    line_end = line_start + data[lo:hi].count(b"\n")
+    slice_bytes = data[lo:hi]
+    if not slice_bytes:
+        line_end = line_start - 1  # an empty range covers no line
+    else:
+        # A trailing newline ends its line: it does not start a covered one.
+        line_end = (
+            line_start - 1 + slice_bytes.count(b"\n") + (0 if slice_bytes.endswith(b"\n") else 1)
+        )
     return SourceSpan(
         ref_id=ref_id,
         version_digest=version,

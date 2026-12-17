@@ -546,54 +546,57 @@ def plan_compilation(
     # path/command, semantic selectors and the full SHA-256 of the returned
     # text; a candidate also requires byte equality with its anchor. Committed
     # slots already hold stubs, so they never serve as duplicate anchors.
+    # Disabled dedup never produces an anchor, so the whole hashing pass is
+    # skipped rather than paying SHA-256 over every tool result for nothing.
     duplicate_anchor: dict[int, str] = {}
-    seen_exact_outputs: dict[tuple[object, ...], tuple[int, str, str]] = {}
-    for pos, res in enumerate(conversation.tool_results):
-        origin = res.origin
-        if res.slot_id in committed:
-            continue
-        if already_transformed(res.content) or looks_sensitive(res.content):
-            continue
-        if origin is None or not origin.identity_complete:
-            continue
-        path = _normalize_path(origin.file_path)
-        command = _normalized_command(origin.command)
-        if not path and not command:
-            continue
-        content_for_hash = (
-            _normalize_volatile_output(res.content)
-            if pol.enable_volatile_dedup and origin.tool_class in ("shell", "search")
-            else res.content
-        )
-        dedup_key = (
-            origin.name,
-            conversation.session_key,
-            path,
-            command,
-            origin.identity_selectors,
-            hashlib.sha256(content_for_hash.encode("utf-8")).hexdigest(),
-        )
-        prev = seen_exact_outputs.get(dedup_key)
-        intervening_edit = prev is not None and any(
-            prev[0] <= et <= res.turn_index for et in all_edit_turns
-        )
-        raw_bytes = len(res.content.encode("utf-8"))
-        if (
-            pol.enable_dedup
-            and raw_bytes >= 512
-            and prev is not None
-            and not intervening_edit
-            and _exact_same(prev[1], content_for_hash)
-        ):
-            duplicate_anchor[pos] = prev[2]
-            continue
-        seen_exact_outputs[dedup_key] = (res.turn_index, content_for_hash, res.slot_id)
+    if pol.enable_dedup:
+        seen_exact_outputs: dict[tuple[object, ...], tuple[int, str, str]] = {}
+        for pos, res in enumerate(conversation.tool_results):
+            origin = res.origin
+            if res.slot_id in committed:
+                continue
+            if already_transformed(res.content) or looks_sensitive(res.content):
+                continue
+            if origin is None or not origin.identity_complete:
+                continue
+            path = _normalize_path(origin.file_path)
+            command = _normalized_command(origin.command)
+            if not path and not command:
+                continue
+            content_for_hash = (
+                _normalize_volatile_output(res.content)
+                if pol.enable_volatile_dedup and origin.tool_class in ("shell", "search")
+                else res.content
+            )
+            dedup_key = (
+                origin.name,
+                conversation.session_key,
+                path,
+                command,
+                origin.identity_selectors,
+                hashlib.sha256(content_for_hash.encode("utf-8")).hexdigest(),
+            )
+            prev = seen_exact_outputs.get(dedup_key)
+            intervening_edit = prev is not None and any(
+                prev[0] <= et <= res.turn_index for et in all_edit_turns
+            )
+            raw_bytes = len(res.content.encode("utf-8"))
+            if (
+                raw_bytes >= 512
+                and prev is not None
+                and not intervening_edit
+                and _exact_same(prev[1], content_for_hash)
+            ):
+                duplicate_anchor[pos] = prev[2]
+                continue
+            seen_exact_outputs[dedup_key] = (res.turn_index, content_for_hash, res.slot_id)
 
-    # Observable read history for slice-aware supersession. Duplicates are
-    # excluded: a stub must never be the reason an earlier original is stubbed.
+    # Observable read history for slice-aware supersession. Duplicates and
+    # already-committed slots are excluded: a stub must never be the reason an
+    # earlier original is stubbed.
     reads_by_path: dict[str, list[tuple[int, int, tuple[tuple[str, str], ...]]]] = {}
     for pos, res in enumerate(conversation.tool_results):
-        if pos in duplicate_anchor:
+        if pos in duplicate_anchor or res.slot_id in committed:
             continue
         origin = res.origin
         if origin is None or origin.tool_class != "read" or not origin.file_path:
@@ -608,7 +611,7 @@ def plan_compilation(
     latest_cmd_slot_pos: dict[tuple[str, str], int] = {}
     if pol.enable_command_supersession:
         for pos, res in enumerate(conversation.tool_results):
-            if pos in duplicate_anchor:
+            if pos in duplicate_anchor or res.slot_id in committed:
                 continue
             origin = res.origin
             if origin is None or origin.tool_class not in ("shell", "search"):

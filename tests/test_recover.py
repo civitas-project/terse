@@ -27,6 +27,20 @@ def test_exact_range_recovery_non_utf8(tmp_path) -> None:
     assert result.text is None
 
 
+def test_range_ending_on_newline_covers_one_line(tmp_path) -> None:
+    ws = make_ws(tmp_path)
+    (ws / "a.txt").write_text("a\nb\nc")
+    svc = TerseService(ws)
+    svc.index()
+    ref = svc.source_ref("a.txt")
+    assert ref is not None
+    result = svc.recover(ref.ref_id, start=0, end=2)  # exact bytes "a\n"
+    assert result.status == "ok"
+    assert result.data == b"a\n"
+    assert result.span is not None
+    assert (result.span.line_start, result.span.line_end) == (1, 1)
+
+
 def test_range_out_of_bounds_is_unavailable(tmp_path) -> None:
     ws = make_ws(tmp_path)
     (ws / "a.txt").write_text("hello")

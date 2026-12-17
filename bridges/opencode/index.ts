@@ -160,7 +160,7 @@ type WorkerOutcome =
 
 interface PendingJob {
   id: string
-  frame: JsonRecord
+  data: Buffer
   bytes: number
   deadline: number
   resolve: (outcome: WorkerOutcome) => void
@@ -305,22 +305,48 @@ function parseLine(rawLine: Buffer): JsonRecord {
 }
 
 class WireReader {
+  // Complete lines are only materialized when a LF actually arrives: chunks
+  // accumulate without copying the growing prefix (no quadratic concat).
   private buffer: Buffer = Buffer.alloc(0)
+  private chunks: Buffer[] = []
+  private chunksBytes = 0
 
   feed(chunk: Buffer): { lines: Buffer[]; overflow: boolean } {
-    this.buffer = Buffer.concat([this.buffer, chunk])
-    const lines: Buffer[] = []
-    let index = this.buffer.indexOf(10)
-    while (index >= 0) {
-      lines.push(Buffer.from(this.buffer.subarray(0, index)))
-      this.buffer = this.buffer.subarray(index + 1)
-      index = this.buffer.indexOf(10)
+    this.chunks.push(chunk)
+    this.chunksBytes += chunk.length
+    let hasNewline = this.buffer.includes(10)
+    if (!hasNewline) hasNewline = this.chunks.some((part) => part.includes(10))
+    if (!hasNewline) {
+      return {
+        lines: [],
+        overflow: this.buffer.length + this.chunksBytes > WORKER_MAX_FRAME_BYTES,
+      }
     }
-    return { lines, overflow: this.buffer.length > WORKER_MAX_FRAME_BYTES }
+    const joined = Buffer.concat(
+      [this.buffer, ...this.chunks],
+      this.buffer.length + this.chunksBytes,
+    )
+    this.chunks = []
+    this.chunksBytes = 0
+    const lines: Buffer[] = []
+    let start = 0
+    let index = joined.indexOf(10)
+    while (index >= 0) {
+      lines.push(joined.subarray(start, index))
+      start = index + 1
+      index = joined.indexOf(10, start)
+    }
+    this.buffer = joined.subarray(start)
+    // A complete oversized line is a protocol violation, exactly like an
+    // unterminated oversized frame (the Python side rejects both).
+    const overflow =
+      this.buffer.length > WORKER_MAX_FRAME_BYTES ||
+      lines.some((line) => line.length > WORKER_MAX_FRAME_BYTES)
+    return { lines, overflow }
   }
 
   get pending(): number {
-    return this.buffer.length
+    return this.buffer.length + this.chunksBytes
   }
 }
 
@@ -358,14 +384,16 @@ class WorkerClient {
     if (this.disposed) return Promise.resolve({ kind: "not_dispatched", reason: "startup" })
     const id = `w${this.generation}-${this.sequence++}`
     const frame: JsonRecord = { v: 1, type: "request", id, op: "filter", payload }
-    const bytes = Buffer.byteLength(JSON.stringify(frame), "utf-8")
+    // Serialize once: the frame is written verbatim later.
+    const data = Buffer.from(JSON.stringify(frame) + "\n", "utf-8")
+    const bytes = data.length
     if (this.queue.length >= WORKER_MAX_QUEUE_JOBS || this.queuedBytes + bytes > WORKER_MAX_QUEUE_BYTES) {
       // Saturation: the native result is returned without dispatching.
       return Promise.resolve({ kind: "not_dispatched", reason: "saturated" })
     }
     const deadline = Date.now() + timeout
     return new Promise<WorkerOutcome>((resolve) => {
-      const job: PendingJob = { id, frame, bytes, deadline, resolve, settled: false }
+      const job: PendingJob = { id, data, bytes, deadline, resolve, settled: false }
       job.timer = setTimeout(() => this.onDeadline(job), timeout)
       job.timer.unref?.()
       this.queue.push(job)
@@ -598,15 +626,14 @@ class WorkerClient {
       return
     }
     this.inflight = job
-    void this.writeFrame(job.frame).then((ok) => {
+    void this.writeFrame(job.data).then((ok) => {
       if (!ok && this.inflight === job) this.failGeneration()
     })
   }
 
-  private writeFrame(frame: JsonRecord): Promise<boolean> {
+  private writeFrame(data: Buffer): Promise<boolean> {
     const stdin = this.child?.stdin
     if (!stdin) return Promise.resolve(false)
-    const data = Buffer.from(JSON.stringify(frame) + "\n", "utf-8")
     return new Promise<boolean>((resolve) => {
       let done = false
       const finish = (ok: boolean) => {
