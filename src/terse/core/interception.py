@@ -301,7 +301,8 @@ class SessionCompactionState:
     committed_slots: tuple[tuple[str, str, str], ...] = ()
     # (slot_id, orig_digest16, grounded_user_text)
     grounded_user: tuple[str, str, str] | None = None
-    # Maps normalized relpath -> sha256[:16] of whole verbatim file body in Turn-0 grounding
+    # Maps exact relpath -> full sha256 of whole verbatim file body in Turn-0
+    # grounding (legacy 16-hex prefixes remain accepted on read)
     grounded_files: tuple[tuple[str, str], ...] = ()
     # Pinned set of tool names kept across turns for KV-cache stability
     kept_tool_names: tuple[str, ...] | None = None
@@ -318,13 +319,15 @@ class SessionCompactionState:
 @dataclass(frozen=True)
 class SlotAction:
     slot_id: str
-    mode: str  # emission_shell | emission_search | emission_read | supersession | age_out | reuse
+    mode: str  # emission_* | supersession | age_out | reuse | duplicate | grounding_dup
     reason: str
     file_path: str
     query_terms: tuple[str, ...]
     estimated_savings_tokens: int
     cached_output: str = ""
     cached_source_digest: str = ""
+    # Duplicate actions only: slot id of the original this stub is anchored to.
+    duplicate_of: str = ""
 
 
 @dataclass(frozen=True)
@@ -337,7 +340,107 @@ class CompilationPlan:
 
 
 def _normalize_path(path: str) -> str:
-    return path.strip().lstrip("./")
+    """Conservative path identity: the raw string, unchanged.
+
+    Leading dots, parent components, absolute roots, whitespace, case and
+    Unicode are all significant. A leading ``./`` is not equated with its
+    absence because the pure core cannot prove the same base directory and
+    tool semantics; resolving against disk is forbidden here.
+    """
+    return path
+
+
+def _exact_same(left: str, right: str) -> bool:
+    """Byte-for-byte equality, sharing the original text when possible."""
+    return left is right or left == right
+
+
+def digest_matches(stored: str, actual: str) -> bool:
+    """Compare a stored digest with a full SHA-256 hex digest.
+
+    Legacy 16-hex prefixes remain accepted so previously persisted session
+    state stays compatible; new values are always written in full.
+    """
+    if stored == actual:
+        return True
+    return len(stored) == 16 and actual.startswith(stored)
+
+
+def _selector_map(selectors: tuple[tuple[str, str], ...]) -> dict[str, object]:
+    return {key: json.loads(value) for key, value in selectors}
+
+
+_LINE_UNIT_KEYS = frozenset({"start_line", "end_line", "line_start", "line_end", "line"})
+_VERSION_KEYS = frozenset({"ref", "version", "rev", "commit", "sha"})
+
+
+def _selector_unit(selectors: tuple[tuple[str, str], ...]) -> str:
+    keys = {key for key, _ in selectors}
+    return "line" if keys & _LINE_UNIT_KEYS else "generic"
+
+
+def _read_slice(selectors: tuple[tuple[str, str], ...]) -> tuple[int, int] | None:
+    """Best-effort [start, end] of a read selection; None when not comparable."""
+    values = _selector_map(selectors)
+
+    def number(key: str) -> int | None:
+        value = values.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    for key in ("range", "lines"):
+        value = values.get(key)
+        if (
+            isinstance(value, list)
+            and len(value) == 2
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in value)
+        ):
+            return (value[0], value[1])
+    start = next(
+        (
+            number(k)
+            for k in ("start_line", "line_start", "start", "offset")
+            if number(k) is not None
+        ),
+        None,
+    )
+    end = next((number(k) for k in ("end_line", "line_end", "end") if number(k) is not None), None)
+    limit = number("limit")
+    if start is not None:
+        if end is not None:
+            return (start, end)
+        if limit is not None:
+            return (start, start + limit)
+        line = number("line")
+        if line is not None:
+            return (line, line)
+        return None
+    line = number("line")
+    if line is not None:
+        return (line, line)
+    return None
+
+
+def _version_identity(selectors: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+    return tuple(sorted((k, v) for k, v in selectors if k in _VERSION_KEYS))
+
+
+def _slice_covers(later: tuple[tuple[str, str], ...], earlier: tuple[tuple[str, str], ...]) -> bool:
+    """True when a later read provably covers the earlier slice."""
+    if later == earlier:
+        return True
+    if _version_identity(later) != _version_identity(earlier):
+        return False
+    if not later:
+        return True  # a full read supersedes any slice
+    if not earlier:
+        return False  # a partial read cannot supersede a full read
+    later_range = _read_slice(later)
+    earlier_range = _read_slice(earlier)
+    if later_range is None or earlier_range is None:
+        return False
+    if _selector_unit(later) != _selector_unit(earlier):
+        return False
+    return later_range[0] <= earlier_range[0] and later_range[1] >= earlier_range[1]
 
 
 def _estimate_stub_savings(raw_bytes: int) -> int:
@@ -367,19 +470,24 @@ def _normalized_command(command: str) -> str:
 
 def _is_superseded(
     res: CanonicalToolResult,
-    latest_read_turn: Mapping[str, int],
+    reads_by_path: Mapping[str, Sequence[tuple[int, int, tuple[tuple[str, str], ...]]]],
     latest_edit_turn: Mapping[str, int],
-    latest_read_slot_pos: Mapping[str, int],
     slot_pos: int,
 ) -> bool:
-    if res.origin is None or res.origin.tool_class != "read" or not res.origin.file_path:
+    origin = res.origin
+    if origin is None or origin.tool_class != "read" or not origin.file_path:
         return False
-    norm = _normalize_path(res.origin.file_path)
+    if not origin.identity_complete:
+        return False
+    norm = _normalize_path(origin.file_path)
     if latest_edit_turn.get(norm, -1) > res.turn_index:
         return True
-    if latest_read_turn.get(norm, -1) > res.turn_index:
-        return True
-    return latest_read_slot_pos.get(norm, -1) > slot_pos
+    for later_pos, later_turn, later_selectors in reads_by_path.get(norm, ()):
+        if later_pos <= slot_pos or later_turn < res.turn_index:
+            continue
+        if _slice_covers(later_selectors, origin.identity_selectors):
+            return True
+    return False
 
 
 def _is_command_superseded(
@@ -389,6 +497,8 @@ def _is_command_superseded(
     slot_pos: int,
 ) -> bool:
     if res.origin is None or res.origin.tool_class not in ("shell", "search"):
+        return False
+    if not res.origin.identity_complete:
         return False
     norm_cmd = _normalized_command(res.origin.command)
     if not norm_cmd:
@@ -419,14 +529,6 @@ def plan_compilation(
         extract_query_terms(conversation.recent_intent_texts) if pol.enable_query_aware else ()
     )
 
-    latest_read_turn: dict[str, int] = {}
-    latest_read_slot_pos: dict[str, int] = {}
-    for pos, res in enumerate(conversation.tool_results):
-        if res.origin is not None and res.origin.tool_class == "read" and res.origin.file_path:
-            norm = _normalize_path(res.origin.file_path)
-            latest_read_turn[norm] = max(latest_read_turn.get(norm, -1), res.turn_index)
-            latest_read_slot_pos[norm] = pos
-
     latest_edit_turn: dict[str, int] = {}
     earliest_edit_turn: dict[str, int] = {}
     all_edit_turns_set: set[int] = set()
@@ -440,38 +542,83 @@ def plan_compilation(
                     earliest_edit_turn[norm] = call.turn_index
     all_edit_turns = tuple(sorted(all_edit_turns_set))
 
+    # Exact-duplicate pre-pass. Identity is the tool name, session scope, exact
+    # path/command, semantic selectors and the full SHA-256 of the returned
+    # text; a candidate also requires byte equality with its anchor. Committed
+    # slots already hold stubs, so they never serve as duplicate anchors.
+    duplicate_anchor: dict[int, str] = {}
+    seen_exact_outputs: dict[tuple[object, ...], tuple[int, str, str]] = {}
+    for pos, res in enumerate(conversation.tool_results):
+        origin = res.origin
+        if res.slot_id in committed:
+            continue
+        if already_transformed(res.content) or looks_sensitive(res.content):
+            continue
+        if origin is None or not origin.identity_complete:
+            continue
+        path = _normalize_path(origin.file_path)
+        command = _normalized_command(origin.command)
+        if not path and not command:
+            continue
+        content_for_hash = (
+            _normalize_volatile_output(res.content)
+            if pol.enable_volatile_dedup and origin.tool_class in ("shell", "search")
+            else res.content
+        )
+        dedup_key = (
+            origin.name,
+            conversation.session_key,
+            path,
+            command,
+            origin.identity_selectors,
+            hashlib.sha256(content_for_hash.encode("utf-8")).hexdigest(),
+        )
+        prev = seen_exact_outputs.get(dedup_key)
+        intervening_edit = prev is not None and any(
+            prev[0] <= et <= res.turn_index for et in all_edit_turns
+        )
+        raw_bytes = len(res.content.encode("utf-8"))
+        if (
+            pol.enable_dedup
+            and raw_bytes >= 512
+            and prev is not None
+            and not intervening_edit
+            and _exact_same(prev[1], content_for_hash)
+        ):
+            duplicate_anchor[pos] = prev[2]
+            continue
+        seen_exact_outputs[dedup_key] = (res.turn_index, content_for_hash, res.slot_id)
+
+    # Observable read history for slice-aware supersession. Duplicates are
+    # excluded: a stub must never be the reason an earlier original is stubbed.
+    reads_by_path: dict[str, list[tuple[int, int, tuple[tuple[str, str], ...]]]] = {}
+    for pos, res in enumerate(conversation.tool_results):
+        if pos in duplicate_anchor:
+            continue
+        origin = res.origin
+        if origin is None or origin.tool_class != "read" or not origin.file_path:
+            continue
+        if not origin.identity_complete:
+            continue
+        reads_by_path.setdefault(_normalize_path(origin.file_path), []).append(
+            (pos, res.turn_index, origin.identity_selectors)
+        )
+
     latest_cmd_turn: dict[tuple[str, str], int] = {}
     latest_cmd_slot_pos: dict[tuple[str, str], int] = {}
     if pol.enable_command_supersession:
-        cmd_seen_outputs: dict[tuple[str, str, str], int] = {}
         for pos, res in enumerate(conversation.tool_results):
-            if res.origin is None or res.origin.tool_class not in ("shell", "search"):
+            if pos in duplicate_anchor:
                 continue
-            norm_cmd = _normalized_command(res.origin.command)
+            origin = res.origin
+            if origin is None or origin.tool_class not in ("shell", "search"):
+                continue
+            if not origin.identity_complete:
+                continue
+            norm_cmd = _normalized_command(origin.command)
             if not norm_cmd:
                 continue
-            raw_b = len(res.content.encode("utf-8"))
-            norm_body = (
-                _normalize_volatile_output(res.content)
-                if pol.enable_volatile_dedup
-                else res.content
-            )
-            cmd_hash_key = (
-                res.origin.name,
-                norm_cmd,
-                hashlib.sha256(norm_body.encode("utf-8")).hexdigest()[:16],
-            )
-            prev_t = cmd_seen_outputs.get(cmd_hash_key)
-            has_edit = prev_t is not None and any(
-                prev_t <= et <= res.turn_index for et in all_edit_turns
-            )
-            is_dup_cmd = pol.enable_dedup and raw_b >= 512 and prev_t is not None and not has_edit
-            cmd_seen_outputs[cmd_hash_key] = res.turn_index
-            if is_dup_cmd:
-                # A no-edit duplicate stub points back to the earlier result, so it
-                # must not mark that earlier canonical result as superseded.
-                continue
-            cmd_key = (res.origin.name, norm_cmd)
+            cmd_key = (origin.name, norm_cmd)
             latest_cmd_turn[cmd_key] = max(latest_cmd_turn.get(cmd_key, -1), res.turn_index)
             latest_cmd_slot_pos[cmd_key] = pos
 
@@ -479,35 +626,23 @@ def plan_compilation(
     actions: list[SlotAction] = []
     retro_candidates: list[tuple[int, SlotAction]] = []
     committed_fallbacks: dict[str, SlotAction] = {}
-    seen_exact_outputs: dict[tuple[str, str, str], int] = {}
     latest_turn = max(0, conversation.turns_count - 1)
 
     for pos, res in enumerate(conversation.tool_results):
         if already_transformed(res.content) or looks_sensitive(res.content):
             continue
         raw_bytes = len(res.content.encode("utf-8"))
-        tool_class = res.origin.tool_class if res.origin else "other"
-        file_path = res.origin.file_path if res.origin else ""
-        content_for_hash = (
-            _normalize_volatile_output(res.content)
-            if pol.enable_volatile_dedup and tool_class in ("shell", "search")
-            else res.content
-        )
-        dedup_key = (
-            res.origin.name if res.origin else "tool",
-            _normalize_path(file_path)
-            or (_normalized_command(res.origin.command) if res.origin else ""),
-            hashlib.sha256(content_for_hash.encode("utf-8")).hexdigest()[:16],
-        )
+        origin = res.origin
+        tool_class = origin.tool_class if origin else "other"
+        file_path = origin.file_path if origin else ""
         file_superseded = pol.enable_supersession and _is_superseded(
-            res, latest_read_turn, latest_edit_turn, latest_read_slot_pos, pos
+            res, reads_by_path, latest_edit_turn, pos
         )
         cmd_superseded = pol.enable_command_supersession and _is_command_superseded(
             res, latest_cmd_turn, latest_cmd_slot_pos, pos
         )
 
         if res.slot_id in committed:
-            seen_exact_outputs[dedup_key] = res.turn_index
             src_digest, cached_text = committed[res.slot_id]
             reuse_action = SlotAction(
                 slot_id=res.slot_id,
@@ -543,15 +678,8 @@ def plan_compilation(
                 actions.append(reuse_action)
             continue
 
-        prev_turn = seen_exact_outputs.get(dedup_key)
-        intervening_edit = prev_turn is not None and any(
-            prev_turn <= et <= res.turn_index for et in all_edit_turns
-        )
-        is_duplicate = (
-            pol.enable_dedup and raw_bytes >= 512 and prev_turn is not None and not intervening_edit
-        )
-        seen_exact_outputs[dedup_key] = res.turn_index
-        if is_duplicate:
+        anchor = duplicate_anchor.get(pos)
+        if anchor is not None:
             actions.append(
                 SlotAction(
                     slot_id=res.slot_id,
@@ -560,6 +688,7 @@ def plan_compilation(
                     file_path=file_path,
                     query_terms=(),
                     estimated_savings_tokens=_estimate_stub_savings(raw_bytes),
+                    duplicate_of=anchor,
                 )
             )
             continue
@@ -613,15 +742,21 @@ def plan_compilation(
             pol.enable_grounding_dedup
             and tool_class == "read"
             and raw_bytes >= 512
+            and origin is not None
+            and origin.identity_complete
+            and not origin.identity_selectors
+            and norm_path
             and norm_path in grounded_files_map
             and (
                 norm_path not in earliest_edit_turn
                 or res.turn_index < earliest_edit_turn[norm_path]
             )
         ):
+            # grounded_files stores whole-file hashes: only a selector-free read
+            # can legitimately equal one.
             unwrapped = strip_read_wrapper(res.content).strip()
-            unwrapped_digest = hashlib.sha256(unwrapped.encode("utf-8")).hexdigest()[:16]
-            if unwrapped_digest == grounded_files_map[norm_path]:
+            unwrapped_digest = hashlib.sha256(unwrapped.encode("utf-8")).hexdigest()
+            if digest_matches(grounded_files_map[norm_path], unwrapped_digest):
                 actions.append(
                     SlotAction(
                         slot_id=res.slot_id,
@@ -689,6 +824,16 @@ def plan_compilation(
                     estimated_savings_tokens=max(0, (raw_bytes // 4) // 2),
                 )
             )
+
+    # A duplicate must never be anchored to a slot that itself becomes a stub:
+    # keep the original whenever the anchor is a retro compaction candidate.
+    retro_slots = {act.slot_id for _turn, act in retro_candidates}
+    if retro_slots:
+        actions = [
+            action
+            for action in actions
+            if not (action.mode == "duplicate" and action.duplicate_of in retro_slots)
+        ]
 
     retro_savings = sum(act.estimated_savings_tokens for _t, act in retro_candidates)
     epoch_triggered = bool(retro_candidates) and retro_savings >= pol.epoch_watermark_tokens

@@ -56,6 +56,7 @@ from terse.core.interception import (
     CompilationPolicy,
     SessionCompactionState,
     already_transformed,
+    digest_matches,
     plan_compilation,
 )
 from terse.core.measurement import (
@@ -1282,11 +1283,11 @@ class RequestInterceptor:
             ):
                 slot_id = conversation.first_user_slot_id
                 raw_text = conversation.first_user_text
-                src_digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:16]
+                src_digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
                 if (
                     grounding_state is not None
                     and grounding_state[0] == slot_id
-                    and grounding_state[1] == src_digest
+                    and digest_matches(grounding_state[1], src_digest)
                 ):
                     user_grounding = (slot_id, grounding_state[2])
                 else:
@@ -1410,11 +1411,11 @@ class RequestInterceptor:
                     content = res.content
                     if already_transformed(content):
                         continue
-                    src_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+                    src_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
 
                     if action.mode == "reuse":
                         if (
-                            action.cached_source_digest == src_digest
+                            digest_matches(action.cached_source_digest, src_digest)
                             and action.cached_output
                             and already_transformed(action.cached_output)
                         ):

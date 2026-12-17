@@ -69,6 +69,13 @@ class CanonicalToolCall:
     file_path: str
     tool_class: ToolClass
     turn_index: int = 0
+    # Semantic selectors (offset/limit/start/end/ref/version/...) exactly as
+    # supplied, with presence preserved (zero is distinct from absent).
+    identity_selectors: tuple[tuple[str, str], ...] = ()
+    # False when the arguments were malformed, ambiguous or carried selector
+    # semantics this decoder does not understand; such a call is never used as
+    # a deduplication or supersession identity.
+    identity_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -112,36 +119,162 @@ def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, default=repr)
 
 
-def _parse_args(raw: object) -> Mapping[str, object] | None:
+def _reject_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    seen: set[str] = set()
+    for key, _value in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate key: {key}")
+        seen.add(key)
+    return dict(pairs)
+
+
+def _parse_args(raw: object) -> tuple[Mapping[str, object] | None, bool]:
+    """Parse tool arguments; ``ok`` is False for malformed or ambiguous JSON."""
+    if raw is None:
+        return None, True
     if isinstance(raw, Mapping):
-        return raw
+        return raw, True
     if isinstance(raw, str):
+        if not raw.strip():
+            return None, True
         try:
-            parsed = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return None
-        return parsed if isinstance(parsed, Mapping) else None
-    return None
+            parsed = json.loads(raw, object_pairs_hook=_reject_duplicate_pairs)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return None, False
+        return (parsed, True) if isinstance(parsed, Mapping) else (None, False)
+    return None, False
 
 
-def _extract_command(args: Mapping[str, object] | None) -> str:
+def _extract_command(args: Mapping[str, object] | None) -> tuple[str, bool]:
+    """First declared command alias, preserving zero/empty semantics exactly."""
     if args is None:
-        return ""
+        return "", True
+    values: list[str] = []
     for key in _CMD_KEYS:
-        val = args.get(key)
-        if isinstance(val, str) and val:
-            return val
-    return ""
+        if key not in args:
+            continue
+        value = args[key]
+        if not isinstance(value, str):
+            return "", False
+        if value:
+            values.append(value)
+    if len(set(values)) > 1:
+        return "", False  # conflicting aliases: ambiguous identity
+    return (values[0] if values else ""), True
 
 
-def _extract_file_path(args: Mapping[str, object] | None) -> str:
+def _extract_file_path(args: Mapping[str, object] | None) -> tuple[str, bool]:
+    """Declared file path alias, returned verbatim (no strip or normalization)."""
     if args is None:
-        return ""
+        return "", True
+    values: list[str] = []
     for key in _FILE_KEYS:
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return ""
+        if key not in args:
+            continue
+        value = args[key]
+        if not isinstance(value, str):
+            return "", False
+        values.append(value)
+    if len(set(values)) > 1:
+        return "", False  # conflicting aliases: ambiguous identity
+    return (values[0] if values else ""), True
+
+
+_NUMERIC_SELECTOR_KEYS = frozenset(
+    {
+        "offset",
+        "limit",
+        "start",
+        "end",
+        "start_line",
+        "end_line",
+        "line_start",
+        "line_end",
+        "line",
+        "count",
+        "head",
+        "tail",
+        "context",
+        "context_lines",
+        "around",
+        "cursor",
+        "page",
+        "max_bytes",
+        "maxBytes",
+        "max_lines",
+        "maxLines",
+    }
+)
+_REF_SELECTOR_KEYS = frozenset(
+    {"ref", "version", "rev", "commit", "sha", "since", "until", "before", "after"}
+)
+_RANGE_SELECTOR_KEYS = frozenset({"range", "lines"})
+_SELECTOR_KEYS = _NUMERIC_SELECTOR_KEYS | _REF_SELECTOR_KEYS | _RANGE_SELECTOR_KEYS
+# Keys whose name hints at result selection but which this decoder does not
+# model. Their presence makes identity incomplete instead of guessing.
+_UNKNOWN_SELECTOR_HINTS = (
+    "offset",
+    "limit",
+    "range",
+    "line",
+    "start",
+    "end",
+    "ref",
+    "version",
+    "rev",
+    "commit",
+    "sha",
+    "cursor",
+    "page",
+    "slice",
+    "since",
+    "until",
+    "before",
+    "after",
+    "head",
+    "tail",
+)
+
+
+def _extract_selectors(
+    args: Mapping[str, object] | None,
+) -> tuple[tuple[tuple[str, str], ...], bool]:
+    """Semantic selectors with exact values; ``ok`` is False when malformed."""
+    if args is None:
+        return (), True
+    selectors: list[tuple[str, str]] = []
+    for key in sorted(args):
+        if key not in _SELECTOR_KEYS:
+            continue
+        value = args[key]
+        if key in _NUMERIC_SELECTOR_KEYS:
+            valid = (isinstance(value, int) and not isinstance(value, bool)) or (
+                isinstance(value, str) and value.isdigit()
+            )
+        elif key in _REF_SELECTOR_KEYS:
+            valid = isinstance(value, str) and bool(value)
+        else:  # range-like: [start, end] or "start-end"
+            valid = (
+                isinstance(value, (list, tuple))
+                and len(value) == 2
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in value)
+            ) or (isinstance(value, str) and bool(value))
+        if not valid:
+            return (), False
+        selectors.append((key, json.dumps(value, sort_keys=True, ensure_ascii=False)))
+    return tuple(selectors), True
+
+
+def _has_unknown_selector_semantics(args: Mapping[str, object] | None) -> bool:
+    if args is None:
+        return False
+    for key in args:
+        if key in _SELECTOR_KEYS:
+            continue
+        lowered = key.lower()
+        if any(hint in lowered for hint in _UNKNOWN_SELECTOR_HINTS):
+            return True
+    return False
 
 
 def _classify_tool(name: str, command: str, file_path: str) -> ToolClass:
@@ -162,9 +295,17 @@ def _classify_tool(name: str, command: str, file_path: str) -> ToolClass:
 def _make_tool_call(
     call_id: str, name: str, raw_args: object, *, turn_index: int = 0
 ) -> CanonicalToolCall:
-    args = _parse_args(raw_args)
-    command = _extract_command(args)
-    file_path = _extract_file_path(args)
+    args, args_ok = _parse_args(raw_args)
+    command, command_ok = _extract_command(args)
+    file_path, path_ok = _extract_file_path(args)
+    selectors, selectors_ok = _extract_selectors(args)
+    identity_complete = (
+        args_ok
+        and command_ok
+        and path_ok
+        and selectors_ok
+        and not _has_unknown_selector_semantics(args)
+    )
     tool_class = _classify_tool(name, command, file_path)
     return CanonicalToolCall(
         call_id=call_id,
@@ -173,6 +314,8 @@ def _make_tool_call(
         file_path=file_path,
         tool_class=tool_class,
         turn_index=turn_index,
+        identity_selectors=selectors,
+        identity_complete=identity_complete,
     )
 
 

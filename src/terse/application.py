@@ -1930,10 +1930,8 @@ class TerseService:
                 if "... [truncated]" not in context_text:
                     for item in bundle.items:
                         if item.span is None and item.fidelity is Fidelity.L4:
-                            norm = item.relpath.strip().lstrip("./")
-                            digest = hashlib.sha256(item.body.strip().encode("utf-8")).hexdigest()[
-                                :16
-                            ]
+                            norm = item.relpath
+                            digest = hashlib.sha256(item.body.strip().encode("utf-8")).hexdigest()
                             grounded_files.append((norm, digest))
             except Exception:  # noqa: BLE001 - fall back to repo file map only
                 context_text = ""
