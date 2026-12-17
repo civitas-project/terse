@@ -155,7 +155,7 @@ async function runTerse(
 
 type WorkerOutcome =
   | { kind: "reply"; reply: JsonRecord }
-  | { kind: "not_dispatched" }
+  | { kind: "not_dispatched"; reason: "startup" | "saturated" | "expired" }
   | { kind: "failed" }
 
 interface PendingJob {
@@ -354,13 +354,13 @@ class WorkerClient {
   }
 
   request(payload: JsonRecord, timeout: number): Promise<WorkerOutcome> {
-    if (this.disposed) return Promise.resolve({ kind: "not_dispatched" })
+    if (this.disposed) return Promise.resolve({ kind: "not_dispatched", reason: "startup" })
     const id = `w${this.generation}-${this.sequence++}`
     const frame: JsonRecord = { v: 1, type: "request", id, op: "filter", payload }
     const bytes = Buffer.byteLength(JSON.stringify(frame), "utf-8")
     if (this.queue.length >= WORKER_MAX_QUEUE_JOBS || this.queuedBytes + bytes > WORKER_MAX_QUEUE_BYTES) {
       // Saturation: the native result is returned without dispatching.
-      return Promise.resolve({ kind: "not_dispatched" })
+      return Promise.resolve({ kind: "not_dispatched", reason: "saturated" })
     }
     const deadline = Date.now() + timeout
     return new Promise<WorkerOutcome>((resolve) => {
@@ -408,7 +408,7 @@ class WorkerClient {
     if (index >= 0) {
       this.queue.splice(index, 1)
       this.queuedBytes -= job.bytes
-      this.settle(job, { kind: "not_dispatched" })
+      this.settle(job, { kind: "not_dispatched", reason: "expired" })
     }
   }
 
@@ -450,6 +450,7 @@ class WorkerClient {
         { stdio: ["pipe", "pipe", "pipe"] },
       ) as ChildLike
     } catch {
+      this.failures += 1
       this.restartAfter = Date.now() + this.nextBackoff()
       return false
     }
@@ -494,7 +495,7 @@ class WorkerClient {
     this.killChild()
     // Dispatched operations are never replayed.
     if (inflight) this.settle(inflight, { kind: "failed" })
-    for (const job of this.queue) this.settle(job, { kind: "not_dispatched" })
+    for (const job of this.queue) this.settle(job, { kind: "not_dispatched", reason: "expired" })
     this.queue = []
     this.queuedBytes = 0
   }
@@ -576,6 +577,11 @@ class WorkerClient {
     if (job === undefined) return
     this.queuedBytes -= job.bytes
     if (job.settled) return
+    if (Date.now() > job.deadline) {
+      // Expired queued jobs are never dispatched.
+      this.settle(job, { kind: "not_dispatched", reason: "expired" })
+      return
+    }
     this.inflight = job
     void this.writeFrame(job.frame).then((ok) => {
       if (!ok && this.inflight === job) this.failGeneration()
@@ -604,6 +610,8 @@ class WorkerClient {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.readyResolver?.(false)
+    this.readyResolver = null
     const inflight = this.inflight
     this.inflight = null
     if (inflight) this.settle(inflight, { kind: "failed" })
@@ -694,9 +702,9 @@ async function maybeTransform(
     const outcome = await client.request(requestPayload, limit)
     if (outcome.kind === "reply") {
       reply = outcome.reply
-    } else if (outcome.kind === "not_dispatched") {
-      // Startup failed or the job expired before dispatch: one-shot is
-      // allowed only within the remaining deadline.
+    } else if (outcome.kind === "not_dispatched" && outcome.reason === "startup") {
+      // Startup failed before dispatch: one-shot is allowed only within the
+      // remaining deadline. Saturated or expired jobs keep the native result.
       const remaining = limit - (Date.now() - started)
       if (remaining > 0) {
         reply = await runTerse(
@@ -827,9 +835,7 @@ async function setup(ctx: unknown): Promise<(() => void) | undefined> {
   // not acquire system authority, so no session-context hook is
   // registered; checkpoints remain available via explicit CLI/MCP restore.
   if (client !== null) {
-    return () => {
-      void client.dispose()
-    }
+    return () => client.dispose()
   }
   return undefined
 }

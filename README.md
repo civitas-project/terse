@@ -100,6 +100,13 @@ Check token savings and cache hit rates after running a task:
 uv run terse stats --workspace /path/to/your-project
 ```
 
+#### Opt-in transports and renderers
+
+Both are off by default and can be rolled back independently:
+
+- **Persistent worker (OpenCode bridge):** set the `transport: "worker"` plugin option to keep one `terse worker` child per plugin instance instead of spawning per tool result. Remove the option or set `"oneshot"` to roll back.
+- **Adaptive rendering (proxy / context text):** pass `--adaptive-rendering` to `terse intercept` or `terse context` to let the pure core choose a table, verbatim span or compact JSON when (and only when) it is cheaper and exactly round-trips. Omit the flag to roll back; legacy rendering is always the fallback.
+
 ### 4. Uninstall Cleanly
 
 To remove Terse-managed entries from a project and restore config backups stored under `.terse/backups/`:

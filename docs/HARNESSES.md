@@ -67,6 +67,17 @@ uv run terse setup --harness opencode --workspace /path/to/your-project
 - `.opencode/plugins/terse/index.ts`: Thin V1/V2 bridge for `tool.execute.after` / `execute.after` (compacts eligible shell outputs only when enabled and original snapshots are authorized).
 - `opencode.json`: Merges only the `mcp.terse` local stdio entry (all unrelated user keys remain intact, with a backup saved under `.terse/backups/`).
 
+### Transport: One-Shot (Default) or Persistent Worker
+
+The bridge accepts a `transport` plugin option:
+
+- `"oneshot"` (default, unchanged): one bounded `python -m terse filter-output` child per tool result.
+- `"worker"`: one persistent `python -m terse worker --workspace ROOT` child per plugin instance, speaking NDJSON v1 over the private pipe. The workspace is bound once at startup; per-message workspace overrides are rejected. One request is in flight at a time with a bounded FIFO (16 jobs / 16 MiB), monotonic IDs per worker generation, a single deadline covering startup and queue wait, and bounded restart backoff.
+
+Both options still require `enabled: true`, and snapshots still require `snapshotOriginal: true`; neither gate changes.
+
+**Rollback:** set `transport` back to `"oneshot"` (or remove it), then reload OpenCode. For V2 the setup teardown shuts the worker down; for V1 the worker exits on idle timeout or stdin EOF and never keeps the host process alive. A crashed worker is reaped and replaced on a later request; an in-flight operation is never replayed.
+
 ### Run With the Local Proxy
 
 For full end-to-end token savings (`~52-53%` measured in paired runs), run `terse intercept` in Terminal 1 and configure your project provider's `baseURL` to `http://127.0.0.1:8765/v1` before running OpenCode in Terminal 2:

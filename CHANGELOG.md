@@ -5,6 +5,19 @@ All notable changes to **Terse** are documented in this file.
 - **SemVer tags & docs:** `v0.1.0-alpha.1` (`0.1.0-alpha.1`)
 - **Python distribution (PEP 440):** `0.1.0a1`
 
+## [Unreleased]
+
+### Added
+- **Persistent worker transport (OpenCode bridge, opt-in):** `transport: "worker"` keeps one `python -m terse worker --workspace ROOT` child per plugin instance, speaking NDJSON v1 over a private pipe with bounded framing, strict validation, one in-flight request, a bounded FIFO and a single deadline covering startup and queue wait. Default stays one-shot.
+- **Adaptive context rendering (opt-in `--adaptive-rendering`):** typed rendering decisions in the pure core (header-once CSV tables only when they round-trip, verbatim spans with provenance outside, compact JSON for structured data); legacy text is the default and the fallback.
+- **Shared wire fixtures** (`tests/fixtures/worker_wire/wire_cases.json`) consumed by both the Python protocol tests and the Bun bridge tests.
+
+### Fixed
+- **Deduplication identity is now conservative:** exact path strings (no destructive `strip`/`lstrip`), decoded semantic selectors (`offset`/`limit`/`start`/`end`/`ref`/`version`) as part of identity, full SHA-256 with byte-equality verification, and slice-aware supersession. Duplicate stubs are never anchored to other stubs or committed stubs, and a partial read can no longer supersede a disjoint slice.
+
+### Changed
+- New session digests are written as full SHA-256 values; legacy 16-hex persisted values remain readable.
+
 ## [0.1.0-alpha.1] - 2026-12-12
 
 Initial public alpha release under the `terse` codename.

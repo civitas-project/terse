@@ -64,8 +64,44 @@ Terse evaluates token efficiency with matched, apples-to-apples paired runs comp
 
 ---
 
-## 3. Scope & Limitations
+## 3. Offline IPC & Renderer Microbenchmark
+
+**Setup:** `uv run python benchmarks/worker_paired.py --pairs 30` on Linux x86_64, Python `3.12.16`, Bun `1.4.5`, fixture seed `1234`, HEAD `c48cca9`. The real TypeScript bridge runs under Bun against the real Python child with identical inputs and policy per arm; arm order alternates every pair. **No model request is made:** these are latency, byte and memory measurements, not task quality or provider savings.
+
+### 3.1 Transport: one-shot vs persistent worker (warm sequential, 30 pairs)
+
+| Workload | Warm p50 (ms) one-shot → worker | Warm p95 (ms) one-shot → worker | Process starts (30 x 20 requests) |
+|---|---|---|---|
+| `short_pass` | `432.57 -> 1.13` | `660.56 -> 3.57` | `600 -> 30` |
+| `verbose_test_failure` | `328.32 -> 15.49` | `477.63 -> 27.98` | `600 -> 30` |
+| `repetitive_rows` | `313.73 -> 7.19` | `504.88 -> 13.86` | `600 -> 30` |
+| `source_snippet` | `359.89 -> 8.91` | `561.54 -> 22.72` | `600 -> 30` |
+| `nested_data` | `308.56 -> 11.94` | `422.88 -> 21.10` | `600 -> 30` |
+| `large_unicode` | `279.68 -> 15.09` | `343.63 -> 23.68` | `300 -> 30` |
+| `near_limit` (~3.5 MiB) | `1,327.29 -> 1,048.79` | `1,432.87 -> 1,139.82` | `90 -> 30` |
+
+- **Cold start** (first call, median): roughly equal, e.g. `verbose_test_failure` `351.4 -> 334.7 ms` and `near_limit` `1,348.6 -> 1,345.8 ms`. The worker pays interpreter startup once; the one-shot arm pays it on every request.
+- **Bursts (8 concurrent):** warm p50 `verbose_test_failure` `957.04 -> 71.80 ms`, `repetitive_rows` `1,078.32 -> 44.10 ms`, `near_limit` `4,368.18 -> 1,144.88 ms`.
+- **Sustained run:** `200` requests, `1` process start, p50 `12.82 ms`, p95 `19.77 ms`, RSS growth `1,512 KiB` over the run.
+- **Fallback rate** (share of results left unchanged): equal between arms on every workload; the worker never introduced an unexpected fallback.
+- **Exact wire bytes** (stdin + stdout, measured on the Python pipes): worker is smaller whenever a request reduces or carries a large payload (`near_limit` `7,175,248 -> 3,587,854 B`, `nested_data` `37,720 -> 19,090 B`), and slightly larger on tiny pass-throughs because of the ready/shutdown frames (`short_pass` `273 -> 364 B`, `verbose_test_failure` `1,873 -> 2,026 B`).
+
+**Qualification:** the worker meets the promotion evidence (zero integrity failures in the protocol/process/acceptance suites, no unexpected fallback, one process per run, stable RSS, lower warm p50 and p95 on every workload) yet **remains opt-in** (`transport: "worker"`); defaults are unchanged.
+
+### 3.2 Renderer: legacy vs adaptive (transport fixed to one-shot CLI)
+
+| Workload | Model-visible bytes legacy → adaptive | Estimated tokens legacy → adaptive | Exact recovery |
+|---|---|---|---|
+| `nested_data` | `16,131 -> 9,509` (`-6,622`) | `4,033 -> 2,378` (`-1,655`) | `true` |
+| all other workloads | unchanged | unchanged | `true` |
+
+No workload regressed. Adaptive stays **opt-in** (`--adaptive-rendering`): a byte/token win on one workload is not evidence of task quality, so no default changes.
+
+---
+
+## 4. Scope & Limitations
 
 - **Verified live workloads:** `opencode v2.5.1` + `9router` `/v1/chat/completions` (`24` pairs, `AC-14 PASS` scoped) and `agy 1.5.29` + `gemini-4-hydrogen-medium` (`3` pairs, pilot scale). *(Raw JSON outputs under `benchmarks/results/` are gitignored local logs; reproduce locally with `uv run python benchmarks/eval_paired.py`.)*
 - **Fixture-verified only:** Native `/v1/messages`, `/v1/responses`, Claude Code, and Codex paths are verified against mock transports, official SDK suites, and loopback TCP tests rather than live paid API runs.
 - **Offline microbenchmark:** Run `uv run python benchmarks/eval_paired.py --compiler-microbench` to check exact byte reduction ratios and recovery fidelity with no model API calls.
+- **Offline IPC/renderer benchmark:** Run `uv run python benchmarks/worker_paired.py` (real TypeScript bridge + real Python child; `--pairs N`, `--quick`) to reproduce the transport and renderer numbers above. No model is called.

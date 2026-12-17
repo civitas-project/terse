@@ -109,11 +109,23 @@ Additional proxy flags:
 - `--no-active-context` / `--no-prune-tools` (fall back to conservative tool-output reduction only)
 - `--protocol-caching` / `--no-protocol-caching` (enabled automatically on Anthropic `/v1/messages` when active context is enabled)
 - `--stateful-responses` (opt-in `/v1/responses` delta continuation via `previous_response_id`)
+- `--adaptive-rendering` / `--no-adaptive-rendering` (opt-in compact rendering of eligible structured tool output; legacy stays the default and the fallback)
 - `--record <path>`, `--record-decisions`
+
+`terse context` also accepts `--adaptive-rendering` for its text output; the versioned `--json` envelope is unchanged.
 
 ---
 
-## 4. MCP Stdio Server (`terse mcp`)
+## 4. Private Bridge Transports
+
+These subcommands exist for the harness integrations and are not part of the public interface:
+
+- `terse filter-output --workspace .` (stdin JSON in, one JSON reply out): the one-shot transport used by the bridge.
+- `terse worker --workspace .`: the persistent NDJSON v1 worker. The workspace is bound once at startup; each frame is one UTF-8 JSON object plus LF, with strict validation, bounded frames (8 MiB), one request in flight, a 60 s idle deadline, and a clean `bye` on shutdown. stdout carries protocol only; stderr carries bounded diagnostics without content.
+
+---
+
+## 5. MCP Stdio Server (`terse mcp`)
 
 Runs an official Python MCP server over stdio bound strictly to `--workspace`:
 
@@ -127,7 +139,7 @@ Exposes exactly two read-only query tools:
 
 ---
 
-## 5. Environment Variables
+## 6. Environment Variables
 
 | Variable | Effect |
 |---|---|
@@ -139,7 +151,7 @@ Exposes exactly two read-only query tools:
 
 ---
 
-## 6. JSON Output & Exit Codes
+## 7. JSON Output & Exit Codes
 
 Pass `--json` to any CLI command for versioned machine-readable output (`{"version": 1, ...}`).
 

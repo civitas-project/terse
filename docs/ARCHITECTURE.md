@@ -39,10 +39,10 @@ Terse sits beside your existing coding harness instead of replacing its executio
 
 | Layer | Modules | Responsibility | Allowed Dependencies |
 |---|---|---|---|
-| **Pure Functional Core** | `src/terse/core/{information,context,optimization,protocols,interception,lifecycle,measurement,evaluation}.py` | Relevance scoring, budget packing (`L1`/`L2`/`L3`), output filters, file folding, IR codecs, schema pruning, epoch compaction, usage contracts | Python `>= 3.12` pure stdlib + `terse.core.*` |
+| **Pure Functional Core** | `src/terse/core/{information,context,optimization,protocols,interception,lifecycle,measurement,evaluation,rendering,worker_protocol}.py` | Relevance scoring, budget packing (`L1`/`L2`/`L3`), output filters, file folding, IR codecs, schema pruning, epoch compaction, usage contracts, adaptive rendering decisions, NDJSON v1 wire contract | Python `>= 3.12` pure stdlib + `terse.core.*` |
 | **Workspace Engine** | `src/terse/{discovery,parsers,storage,application}.py` | Symlink-safe walk, AST/lexical parsing, `dir_fd` SQLite FTS5 + blobs, `TerseService` use cases | Pure core + stdlib (`sqlite3`, `os`, `ast`) |
-| **Harness Adapters** | `src/terse/{hooks,installer}.py`, `bridges/opencode/index.ts` | Conflict-safe manifests/backups, `agy`/Claude/Codex hooks, OpenCode V1/V2 bridge | `TerseService`, pure core (no proxy imports) |
-| **Boundary Surfaces** | `src/terse/{cli,mcp_server,interceptor}.py` | CLI subcommands, bounded stdio MCP (`context`, `recover`), loopback ASGI HTTP proxy | `TerseService`, harness adapters, pure core (`cli` imports `storage` only for `CorruptStoreError`) |
+| **Harness Adapters** | `src/terse/{hooks,installer}.py`, `bridges/opencode/index.ts` | Conflict-safe manifests/backups, `agy`/Claude/Codex hooks, OpenCode V1/V2 bridge (one-shot and persistent-worker transports) | `TerseService`, pure core (no proxy imports) |
+| **Boundary Surfaces** | `src/terse/{cli,mcp_server,interceptor,worker}.py` | CLI subcommands, bounded stdio MCP (`context`, `recover`), loopback ASGI HTTP proxy, private NDJSON worker adapter | `TerseService`, harness adapters, pure core (`cli` imports `storage` only for `CorruptStoreError`) |
 
 ---
 
@@ -63,10 +63,30 @@ Terse sits beside your existing coding harness instead of replacing its executio
 3. **Structural File Folding:** Folds source files `>= 2048 B` in allowed paths while preserving line numbers, query matches, and `TODO`/`FIXME` lines.
 4. **Multi-Turn Dedup & Epoch Compaction:** In `terse intercept`, removes duplicate tool outputs, supersedes stale reads after edits, and batches historical compactions behind KV-cache watermarks (`1800` and `6000` tokens).
 5. **Protocol & Schema Pruning:** Drops unused non-coding tools, trims verbose tool schemas while keeping preconditions, and supports opt-in `--trim-system-prompt`, `--protocol-caching`, and `--stateful-responses`.
+6. **Observable-History Deduplication (M01):** Tool-call identity comes only from what the conversation shows: the exact tool name, the raw path string (no `strip`/`lstrip`), decoded semantic selectors (`offset`/`limit`/`start`/`end`/`ref`/`version`, zero distinct from absent), the full SHA-256 of the returned text and a byte-equality check. Committed stubs are never duplicate anchors, and a partial read never supersedes a disjoint slice.
+7. **Persistent Worker Transport (M02-M04, opt-in):** The OpenCode bridge can keep one `python -m terse worker --workspace ROOT` child per plugin instance instead of spawning per tool result. The private pipe speaks NDJSON v1 (`ready`/`request`/`response`/`error`/`shutdown`/`bye`) with bounded frames, strict validation, one in-flight request, a bounded FIFO and a single deadline covering startup and queue wait. The workspace is bound once; per-message overrides are rejected. Default remains one-shot.
+8. **Adaptive Rendering (M05, opt-in):** A typed decision in the pure core picks between legacy text, a header-once CSV table (only when every cell round-trips), verbatim spans (provenance outside the span) and compact JSON. Legacy wins ties, invalid candidates and no-gain cases. Default remains legacy.
 
 ---
 
-## 5. Architecture Decision Records
+## 5. Deduplication Identity: What It Sees and What It Cannot See
+
+Deduplication uses **observable tool-call history only**: the assistant's declared tool name and arguments, the returned tool text, and the turn order of the conversation. It deliberately does **not**:
+
+- inspect Git `HEAD`, the index or the working tree state;
+- hash the full on-disk file (only the returned text is hashed);
+- detect every external modification (an editor, another process or a checkout can change a file without a tool call).
+
+Consequences, as shipped:
+
+- **After an observed edit:** any edit turn between two identical results blocks duplicate removal, even an edit of an unrelated file. An edit of the exact same path also supersedes earlier reads of that path (slice-aware: a later full read supersedes any slice; a later partial read supersedes only a covered slice).
+- **When identity is incomplete:** malformed arguments, conflicting aliases, duplicate JSON keys, unknown selector semantics or a missing origin/path disable identity-based reduction for that result; the original is kept.
+- **When text matches across distinct paths or slices:** the results are never equated. Paths are compared as exact strings, and selectors are part of identity, so `a.py` and `./a.py`, `.config.py` and `config.py`, or the same path at different offsets are distinct.
+- **Recovery vs meaning:** recovery preserves the original output bytes exactly. It cannot establish semantic equivalence between the original and the reduced view; only the byte-level retention and the rendered marker are promised.
+
+---
+
+## 6. Architecture Decision Records
 
 - [ADR-0001: Pure Standard-Library Core and Layered Import Boundaries](adr/0001-pure-stdlib-core-and-layer-boundaries.md)
 - [ADR-0002: Authority Isolation and Lossless Recoverable Reduction](adr/0002-authority-isolation-and-recoverable-reduction.md)

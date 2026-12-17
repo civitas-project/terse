@@ -229,6 +229,16 @@
       ],
       "error": "blank_frame",
       "eof": false
+    },
+    {
+      "name": "nesting_too_deep",
+      "kind": "stream",
+      "chunks": [
+        "{\"v\":1,\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}\n"
+      ],
+      "frames": [],
+      "error": "nesting_too_deep",
+      "eof": false
     }
   ],
   "reply_cases": [
