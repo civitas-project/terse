@@ -328,6 +328,13 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 send({"v": 1, "type": "ready"})
+if mode == "die_after_ready":
+    try:
+        os.close(0)
+    except OSError:
+        pass
+    time.sleep(0.2)
+    sys.exit(1)
 count = 0
 for line in sys.stdin:
     try:
@@ -493,3 +500,32 @@ def test_bridge_worker_blocked_stdin_settles_within_deadline(tmp_path) -> None:
     )
     assert out["unchanged"] == 1
     assert out["elapsed_ms"] < 4000
+
+
+def test_bridge_worker_child_death_during_write_falls_back(tmp_path) -> None:
+    """A write racing child death must settle native, never crash the host."""
+    huge = "x" * (96 * 1024)
+    fake = write_fake_worker(tmp_path)
+    out = run_harness(
+        tmp_path,
+        "worker_fake",
+        env_overrides={
+            "TERSE_FAKE_PYTHON": str(fake),
+            "TERSE_FAKE_MODE": "die_after_ready",
+            "TERSE_FAKE_CALLS": "1",
+            "TERSE_FAKE_TIMEOUT": "3000",
+            "TERSE_TEST_OUTPUT": huge,
+        },
+    )
+    assert out["unchanged"] == 1
+
+
+def test_bridge_v1_worker_does_not_keep_host_alive(tmp_path) -> None:
+    import time
+
+    started = time.monotonic()
+    out = run_harness(tmp_path, "worker_v1")
+    elapsed = time.monotonic() - started
+    assert out["result_prefix"].startswith("terse-filtered:")
+    # The worker's idle timeout is 60 s; a host kept alive by it would show it.
+    assert elapsed < 30, elapsed

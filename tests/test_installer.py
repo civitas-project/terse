@@ -154,3 +154,62 @@ def test_doctor_probe_shape_for_all_harnesses() -> None:
         assert info["capabilities"]
         for cap in info["capabilities"]:
             assert {"operation", "surface", "state"} <= set(cap)
+
+
+def test_opencode_bridge_from_built_wheel(tmp_path) -> None:
+    """The packaged bridge installs, upgrades, conflicts and uninstalls."""
+    import os
+    import subprocess
+    import sys
+    import zipfile
+
+    wheel_dir = tmp_path / "dist"
+    subprocess.run(
+        ["uv", "build", "--wheel", "--out-dir", str(wheel_dir)],
+        cwd=REPO,
+        check=True,
+        capture_output=True,
+    )
+    wheel = next(wheel_dir.glob("*.whl"))
+    extracted = tmp_path / "wheel"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(extracted)
+    packaged = extracted / "terse" / "_bridges" / "opencode" / "index.ts"
+    assert packaged.read_bytes() == (REPO / "bridges" / "opencode" / "index.ts").read_bytes()
+
+    project = tmp_path / "project"
+    project.mkdir()
+    env = {**os.environ, "PYTHONPATH": str(extracted)}
+
+    def terse(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "terse", *args],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    bridge = project / ".opencode" / "plugins" / "terse" / "index.ts"
+    first = terse("install", "--harness", "opencode", "--workspace", str(project), "--json")
+    assert first.returncode == 0, first.stderr
+    assert bridge.read_bytes() == packaged.read_bytes()
+
+    upgrade = terse("install", "--harness", "opencode", "--workspace", str(project), "--json")
+    assert upgrade.returncode == 0
+    assert json.loads(upgrade.stdout)["changed"] == []
+
+    bridge.write_text(bridge.read_text() + "// user edit\n")
+    conflict = terse("install", "--harness", "opencode", "--workspace", str(project), "--json")
+    assert conflict.returncode == 3
+    assert "user edit" in bridge.read_text()
+
+    forced = terse(
+        "install", "--harness", "opencode", "--workspace", str(project), "--json", "--force"
+    )
+    assert forced.returncode == 0
+    assert list((project / ".terse" / "backups").glob("*.bak"))
+
+    removed = terse("uninstall", "--harness", "opencode", "--workspace", str(project), "--json")
+    assert removed.returncode == 0
+    assert not bridge.exists()

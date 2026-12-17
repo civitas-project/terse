@@ -172,6 +172,7 @@ interface ChildLike {
   stdin: {
     write: (data: Buffer) => boolean
     end: () => void
+    on: (event: string, fn: () => void) => void
     once: (event: string, fn: () => void) => void
   } | null
   stdout: { on: (event: string, fn: (chunk: Buffer) => void) => void } | null
@@ -455,14 +456,28 @@ class WorkerClient {
       return false
     }
     this.child = child
-    // Never keep the host process alive for the worker (V1 has no teardown).
+    // Never keep the host process alive for the worker (V1 has no teardown):
+    // the process handle and every stdio pipe handle must be unref'd.
     child.unref?.()
+    for (const handle of [child.stdin, child.stdout, child.stderr]) {
+      const maybe = handle as { unref?: () => void } | null
+      maybe?.unref?.()
+    }
     child.stdout?.on("data", (chunk: Buffer) => {
       if (this.child === child) this.onData(Buffer.from(chunk))
+    })
+    // A stream error (EPIPE when the child dies mid-write, for example) must
+    // fail the generation open, never escape as an unhandled error event.
+    child.stdin?.on("error", () => {
+      if (this.child === child) this.failGeneration()
+    })
+    child.stdout?.on("error", () => {
+      if (this.child === child) this.failGeneration()
     })
     // Stderr is drained continuously and discarded: it can never block the
     // worker and never floods memory.
     child.stderr?.on("data", () => {})
+    child.stderr?.on("error", () => {})
     child.on("error", () => {
       if (this.child === child) this.onChildGone()
     })
