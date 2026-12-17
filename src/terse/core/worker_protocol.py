@@ -227,6 +227,7 @@ _FILTER_PAYLOAD_KEYS = frozenset(
         "neutral",
         "min_bytes",
         "snapshot_original",
+        "adaptive",
     }
 )
 
@@ -256,7 +257,7 @@ def validate_filter_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         string(key)
     for key in ("exit_code", "signal", "min_bytes"):
         integer(key)
-    for key in ("truncated", "neutral", "snapshot_original"):
+    for key in ("truncated", "neutral", "snapshot_original", "adaptive"):
         boolean(key)
     terms = payload.get("query_terms")
     if "query_terms" in payload and (

@@ -21,7 +21,6 @@ from pathlib import Path, PurePath
 from typing import Any
 
 from terse.application import TerseService
-from terse.core.optimization import is_already_transformed
 from terse.core.worker_protocol import (
     IDLE_TIMEOUT_S,
     FrameSplitter,
@@ -127,7 +126,7 @@ def _verified_transform(
     original = payload.get("output")
     if not isinstance(output, str) or not output or not isinstance(recover_ref, str):
         return False
-    if not is_already_transformed(output) or recover_ref not in output:
+    if recover_ref not in output:
         return False
     if not isinstance(original, str):
         return False
