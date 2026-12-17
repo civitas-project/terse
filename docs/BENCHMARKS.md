@@ -66,7 +66,7 @@ Terse evaluates token efficiency with matched, apples-to-apples paired runs comp
 
 ## 3. Offline IPC & Renderer Microbenchmark
 
-**Setup:** `uv run python benchmarks/worker_paired.py --pairs 30` on Linux x86_64, Python `3.12.16`, Bun `1.4.5`, fixture seed `1234`, HEAD `c48cca9`. The real TypeScript bridge runs under Bun against the real Python child with identical inputs and policy per arm; arm order alternates every pair. **No model request is made:** these are latency, byte and memory measurements, not task quality or provider savings.
+**Setup:** `uv run python benchmarks/worker_paired.py --pairs 30` on Linux x86_64, Python `3.12.16`, Bun `1.4.5`, fixture seed `1234`, measured at commit `c48cca9` (a later bridge fix is lifecycle-only - stream error handling and pipe unref - and does not change the measured request path). The real TypeScript bridge runs under Bun against the real Python child with identical inputs and policy per arm; arm order alternates every pair. **No model request is made:** these are latency, byte and memory measurements, not task quality or provider savings.
 
 ### 3.1 Transport: one-shot vs persistent worker (warm sequential, 30 pairs)
 
