@@ -1818,7 +1818,12 @@ class TerseService:
             return reply
 
         if not snapshot:
-            result = transform_tool_output(evidence, recoverable=False, min_bytes=min_bytes)
+            result = transform_tool_output(
+                evidence,
+                recoverable=False,
+                min_bytes=min_bytes,
+                adaptive=bool(payload.get("adaptive")),
+            )
             return respond(
                 {
                     "action": "pass",
@@ -1829,7 +1834,12 @@ class TerseService:
                     "recover_ref": None,
                 }
             )
-        result = transform_tool_output(evidence, recoverable=True, min_bytes=min_bytes)
+        result = transform_tool_output(
+            evidence,
+            recoverable=True,
+            min_bytes=min_bytes,
+            adaptive=bool(payload.get("adaptive")),
+        )
         if result.action != "transform":
             return respond(
                 {

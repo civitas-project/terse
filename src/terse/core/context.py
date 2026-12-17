@@ -313,8 +313,13 @@ class ContextBundle:
         }
 
 
-def render_text(bundle: ContextBundle) -> str:
-    """Deterministic text rendering; stable prefix, sorted items."""
+def render_text(bundle: ContextBundle, *, adaptive: bool = False) -> str:
+    """Deterministic text rendering; stable prefix, sorted items.
+
+    ``adaptive`` only changes the representation of homogeneous typed rows
+    (omitted references); the legacy text remains the default and the
+    fallback whenever the table cannot round-trip or does not save tokens.
+    """
     header = (
         f"terse-context v1 workspace={bundle.workspace_id} generation={bundle.generation} "
         f"sufficiency={bundle.sufficiency.value} budget={bundle.budget_tokens} "
@@ -328,10 +333,25 @@ def render_text(bundle: ContextBundle) -> str:
     for item in ordered:
         lines.append(item.header_line())
         lines.append(item.body.rstrip("\n"))
-    for omitted in bundle.omitted:
-        lines.append(
-            f"omitted: ref={omitted.ref_id} relpath={omitted.relpath} reason={omitted.reason}"
+    omitted_legacy = [
+        f"omitted: ref={omitted.ref_id} relpath={omitted.relpath} reason={omitted.reason}"
+        for omitted in bundle.omitted
+    ]
+    rendered_omitted = False
+    if adaptive and bundle.omitted:
+        from terse.core.rendering import render_table
+
+        decision = render_table(
+            ["ref", "relpath", "reason"],
+            [(o.ref_id, o.relpath, o.reason) for o in bundle.omitted],
+            legacy_text="\n".join(omitted_legacy),
         )
+        if decision.mode == "adaptive":
+            lines.append("omitted rows (ref,relpath,reason):")
+            lines.append(decision.text)
+            rendered_omitted = True
+    if not rendered_omitted:
+        lines.extend(omitted_legacy)
     for unknown in bundle.unknown:
         lines.append(f"unknown: {unknown}")
     return "\n".join(lines) + "\n"

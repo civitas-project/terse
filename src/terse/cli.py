@@ -71,6 +71,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--high-risk", action="store_true")
     p.add_argument("--expand-hops", type=int, default=2)
     p.add_argument("--max-candidates", type=int, default=64)
+    p.add_argument(
+        "--adaptive-rendering",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "render homogeneous typed rows adaptively in text output "
+            "(default: False; the versioned JSON envelope is unchanged)"
+        ),
+    )
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("recover", help="recover exact bytes for a ref")
@@ -260,6 +269,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--adaptive-rendering",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "render eligible structured tool output adaptively (compact JSON) instead of "
+            "passing it through (default: False; legacy rendering is always the fallback)"
+        ),
+    )
+    p.add_argument(
         "--grounding-budget-tokens",
         type=int,
         default=1200,
@@ -334,7 +352,7 @@ def _cmd_context(args: argparse.Namespace) -> int:
         max_candidates=args.max_candidates,
     )
     payload = {"version": 1, "status": bundle.sufficiency.value, "bundle": bundle.to_dict()}
-    _emit(payload, as_json=args.json, text=render_text(bundle))
+    _emit(payload, as_json=args.json, text=render_text(bundle, adaptive=args.adaptive_rendering))
     if bundle.sufficiency.value in ("blocked", "unknown"):
         return 2
     return 0
@@ -878,6 +896,7 @@ def _build_intercept_config(args: argparse.Namespace) -> Any:
         )
         options["protocol_caching"] = active_ctx and resolved_proto == "anthropic_messages"
     options["stateful_responses"] = bool(args.stateful_responses)
+    options["adaptive_rendering"] = bool(args.adaptive_rendering)
     return InterceptorConfig(
         upstream_url=args.upstream,
         host=args.host,

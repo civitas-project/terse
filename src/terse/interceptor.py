@@ -175,6 +175,7 @@ class InterceptorConfig:
     trim_system_prompt: bool = False
     protocol_caching: bool = False
     stateful_responses: bool = False
+    adaptive_rendering: bool = False
     max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS
 
     @property
@@ -1438,6 +1439,7 @@ class RequestInterceptor:
                                     "snapshot_original": True,
                                     "query_terms": list(action.query_terms),
                                     "neutral": active,
+                                    "adaptive": self.config.adaptive_rendering,
                                 }
                             )
                         else:
@@ -1461,6 +1463,7 @@ class RequestInterceptor:
                                     "snapshot_original": True,
                                     "query_terms": list(action.query_terms),
                                     "neutral": active,
+                                    "adaptive": self.config.adaptive_rendering,
                                 }
                             )
                         reduced = reply.get("output")

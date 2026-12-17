@@ -1349,11 +1349,14 @@ def transform_tool_output(
     *,
     recoverable: bool,
     min_bytes: int = BYPASS_MAX_BYTES,
+    adaptive: bool = False,
 ) -> FilterResult:
     """Transform known evidence-preserving formats; otherwise pass through.
 
     Never reruns commands, never hides material failures/warnings, never
     transforms sensitive or unrecoverable output, and is idempotent.
+    ``adaptive`` adds only a compact-JSON candidate for structured output;
+    the legacy format filters above still run first.
     """
     output = evidence.output
     if is_already_transformed(output):
@@ -1393,6 +1396,20 @@ def transform_tool_output(
         # character counts are not tokens (A12).
         if _estimate_tokens(result.output) + RECOVERY_WRAPPER_TOKENS < original_est:
             return result
+    if adaptive:
+        from terse.core.rendering import render_json_text
+
+        decision = render_json_text(output)
+        if decision.mode == "adaptive":
+            candidate = decision.text + "\n"
+            if _estimate_tokens(candidate) + RECOVERY_WRAPPER_TOKENS < original_est:
+                return FilterResult(
+                    action="transform",
+                    output=candidate,
+                    format="json",
+                    omitted_lines=0,
+                    diagnostics=(decision.reason,),
+                )
     return _pass(evidence, "unknown", "unknown format")
 
 
