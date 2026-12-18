@@ -1,0 +1,59 @@
+{"id": "manifest-count", "observed": [105, 105], "expected": [105, 105], "status": "PASS"}
+{"id": "manifest-links", "observed": ["AUD-D03-05", "AUD-D03-06"], "expected": [], "status": "FAIL"}
+{"id": "original", "observed": true, "expected": true, "status": "PASS"}
+{"id": "partial-recovery", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "missing-visibility", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "fractional-recovery", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "no-successes", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "missing-latency", "observed": "exception KeyError", "expected": false, "status": "FAIL"}
+{"id": "wrong-transform", "observed": false, "expected": false, "status": "PASS"}
+{"id": "faulty-table", "observed": false, "expected": false, "status": "PASS"}
+{"id": "missing-hook", "observed": false, "expected": false, "status": "PASS"}
+{"id": "no-renderer-trials", "observed": false, "expected": false, "status": "PASS"}
+{"id": "failed-transform", "observed": false, "expected": false, "status": "PASS"}
+{"id": "wrong-id", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "no-seed", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "number-0", "observed": false, "expected": false, "status": "PASS"}
+{"id": "number-1", "observed": false, "expected": false, "status": "PASS"}
+{"id": "number-2", "observed": false, "expected": false, "status": "PASS"}
+{"id": "number-3", "observed": false, "expected": false, "status": "PASS"}
+{"id": "swapped-source", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "json-minifier", "observed": "{\"a\":[-0,1e-400,1.20E+003,\"x  y\"]}", "expected": "{\"a\":[-0,1e-400,1.20E+003,\"x  y\"]}", "status": "PASS"}
+{"id": "disjoint", "observed": 170, "expected": 170, "status": "PASS"}
+{"id": "subset", "observed": 120, "expected": 120, "status": "PASS"}
+{"id": "provider-total", "observed": 170, "expected": 200, "status": "FAIL"}
+{"id": "missing-cost", "observed": null, "expected": null, "status": "PASS"}
+{"id": "missing-cost-correctness", "observed": -1, "expected": -1, "status": "PASS"}
+{"id": "snapshot-aggregate", "observed": 100, "expected": 100, "status": "PASS"}
+{"id": "snapshot-paired", "observed": -100, "expected": 0, "status": "FAIL"}
+{"id": "strict-live", "observed": false, "expected": false, "status": "PASS"}
+{"id": "limit-admission", "observed": [], "expected": [], "status": "PASS"}
+{"id": "framing-seed1234", "observed": 100, "expected": 100, "status": "PASS"}
+{"id": "discovery", "observed": ["ok.py"], "expected": ["ok.py"], "status": "PASS"}
+{"id": "recovery", "observed": true, "expected": true, "status": "PASS"}
+{"id": "visible", "observed": true, "expected": true, "status": "PASS"}
+{"id": "snapshot-disabled", "observed": "pass", "expected": "pass", "status": "PASS"}
+{"id": "direct-identity_m01", "observed": 18, "expected": 18, "status": "PASS"}
+{"id": "direct-adaptive_context_tables", "observed": 11, "expected": 11, "status": "PASS"}
+{"id": "direct-benchmark_qualification", "observed": 31, "expected": 31, "status": "PASS"}
+{"id": "direct-core_interception", "observed": 19, "expected": 19, "status": "PASS"}
+{"id": "five-vs-one", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "missing-probe", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "wrong-hook-scope", "observed": false, "expected": false, "status": "PASS"}
+{"id": "explicit-digest-check", "observed": "insufficient evidence", "expected": "insufficient evidence", "status": "PASS"}
+{"id": "stream-incomplete", "observed": true, "expected": false, "status": "FAIL"}
+{"id": "zero-snapshot-0", "observed": null, "expected": 0, "status": "FAIL"}
+{"id": "zero-snapshot-1", "observed": 0, "expected": 0, "status": "PASS"}
+{"id": "custom-store-owns-only-A", "observed": [false, true, false, false], "expected": [false, true, true, true], "status": "FAIL"}
+{"id": "default-reindex", "observed": 1, "expected": 1, "status": "PASS"}
+{"id": "unrelated-file-default", "observed": true, "expected": true, "status": "PASS"}
+{"id": "unrelated-file-custom", "observed": false, "expected": true, "status": "FAIL"}
+{"id": "custom-expiry-isolation", "observed": false, "expected": true, "status": "FAIL"}
+{"version":1,"transport":"oneshot","adaptiveRendering":false,"bytes":8802,"status":"PASS"}
+{"version":1,"transport":"oneshot","adaptiveRendering":true,"bytes":7227,"status":"PASS"}
+{"version":1,"transport":"worker","adaptiveRendering":false,"bytes":8802,"status":"PASS"}
+{"version":1,"transport":"worker","adaptiveRendering":true,"bytes":7227,"status":"PASS"}
+{"version":2,"transport":"oneshot","adaptiveRendering":false,"bytes":8802,"status":"PASS"}
+{"version":2,"transport":"oneshot","adaptiveRendering":true,"bytes":7227,"status":"PASS"}
+{"version":2,"transport":"worker","adaptiveRendering":false,"bytes":8802,"status":"PASS"}
+{"version":2,"transport":"worker","adaptiveRendering":true,"bytes":7227,"status":"PASS"}

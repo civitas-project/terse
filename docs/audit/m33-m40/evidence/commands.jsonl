@@ -1,0 +1,18 @@
+{"artifact": null, "command": "uv lock --check", "exit": 0, "id": "lock"}
+{"artifact": null, "command": "uv run ruff check .", "exit": 0, "id": "ruff"}
+{"artifact": null, "command": "uv run ruff format --check .", "exit": 0, "id": "format"}
+{"artifact": null, "command": "uv run mypy --strict src/terse", "exit": 0, "id": "mypy"}
+{"artifact": "evidence/pytest-full.log", "command": "uv run pytest -q -ra", "exit": 0, "id": "pytest-312"}
+{"artifact": "evidence/pytest-313.log", "command": "uv run --python 3.13 pytest -q", "exit": 0, "id": "pytest-313"}
+{"artifact": "evidence/pytest-314.log", "command": "uv run --python 3.14 pytest -q", "exit": 0, "id": "pytest-314"}
+{"artifact": "evidence/adaptive-dry-run.json", "command": "uv run python benchmarks/adaptive_live_eval.py --dry-run --json", "exit": 0, "id": "adaptive-dry-run"}
+{"artifact": "evidence/compiler-microbench.txt", "command": "uv run python benchmarks/eval_paired.py --compiler-microbench", "exit": 0, "id": "compiler-microbench"}
+{"artifact": "evidence/benchmark-quick.json", "command": "uv run python benchmarks/worker_paired.py --quick --json", "exit": 0, "id": "worker-quick"}
+{"artifact": "evidence/benchmark-30pairs.json", "command": "uv run python benchmarks/worker_paired.py --pairs 30 --json", "exit": 0, "id": "worker-30"}
+{"artifact": "evidence/wheel-smoke.txt", "command": "uv build --wheel && clean-venv install/smoke", "exit": 0, "id": "wheel"}
+{"artifact": null, "command": "git diff --exit-code 8b984ba5b0a465e9e61fbe1f8e624d813c2c4f38 -- docs/audit/m25-m32/", "exit": 0, "id": "historical-docs"}
+{"artifact": null, "command": "git diff --check", "exit": 0, "id": "diff-check"}
+{"artifact": "evidence/verify-baseline.jsonl", "command": "uv run --locked python \"$KIT/verify.py\" --baseline", "exit": 0, "id": "verify-baseline"}
+{"artifact": "evidence/verify-candidate.jsonl", "command": "uv run --locked python \"$KIT/verify.py\" --candidate", "exit": 0, "id": "verify-candidate"}
+{"artifact": null, "command": "uv run python docs/audit/m33-m40/tools/check_audit.py --root docs/audit/m33-m40", "exit": 0, "id": "audit-check"}
+{"artifact": "evidence/checker-mutations.json", "command": "uv run python docs/audit/m33-m40/tools/check_mutations.py", "exit": 0, "id": "audit-mutations"}

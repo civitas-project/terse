@@ -1,0 +1,67 @@
+--- version ---
+terse 0.1.0a1
+--- index ---
+{
+  "diagnostics": [],
+  "files": 1,
+  "generation": 1,
+  "parsed": 1,
+  "removed": 0,
+  "reused": 0,
+  "skipped": [
+    {
+      "reason": "default-excluded",
+      "relpath": ".terse"
+    }
+  ],
+  "status": "ok",
+  "version": 1
+}
+--- status ---
+{
+  "blobs": 0,
+  "generation": 1,
+  "latest_checkpoint_seq": null,
+  "policy_version": 1,
+  "refs": [
+    "src_4012fbada23231b90b26c46f"
+  ],
+  "root": "/tmp/opencode/m33-m40/wheel-ws",
+  "sources": 1,
+  "store": "ok",
+  "symbols": 1,
+  "version": 1,
+  "workspace_id": "ws_4697e90aca82f47a9dde18e5"
+}
+--- install hooks ---
+{
+  "action": "install",
+  "changed": [
+    ".opencode/plugins/terse/index.ts",
+    "opencode.json"
+  ],
+  "conflicts": [],
+  "dry_run": false,
+  "harness": "opencode",
+  "manifest": ".terse/install-manifest-opencode.json",
+  "version": 1
+}
+--- installed files ---
+/tmp/opencode/m33-m40/wheel-ws/.opencode/plugins/terse/index.ts
+--- filter + recover ---
+action transform has_ref True
+recover_status ok exact True sha256 de6f1e3bd90ae5577e8f8c472c7cadd4d97b4d2315043ed72142dde63ce3bc23
+--- uninstall ---
+{
+  "action": "uninstall",
+  "changed": [
+    ".opencode/plugins/terse/index.ts",
+    "opencode.json"
+  ],
+  "conflicts": [],
+  "dry_run": false,
+  "harness": "opencode",
+  "manifest": null,
+  "version": 1
+}
+--- remaining ---

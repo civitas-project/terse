@@ -1,0 +1,8 @@
+{
+ "baseline_sha": "8b984ba5b0a465e9e61fbe1f8e624d813c2c4f38",
+ "candidate_tree_digest": "4055edc5124469768e29d510523e079c49c47b66499669b2648a55c587fae569",
+ "configuration": "offline-linux-x86_64-python3.12",
+ "environment": "Linux-x86_64; Python 3.12.16; Node v26.13.1; Bun 1.4.5",
+ "generator": "docs/audit/m33-m40/tools/build_package.py",
+ "oracle": "m33-m40-oracle-v1"
+}

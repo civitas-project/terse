@@ -187,8 +187,19 @@ class WorkspaceStore:
     def __init__(self, root: Path, db_path: Path | None = None) -> None:
         self.root = root.resolve()
         self.state_dir = self.root / ".terse"
+        self._custom_db = db_path is not None
         self.db_path = db_path.resolve() if db_path is not None else self.state_dir / "terse.db"
-        self.blobs_dir = self.db_path.parent / "blobs"
+        if self._custom_db:
+            # A custom database never owns its parent directory. Each database
+            # gets an exclusive blob namespace derived from its resolved path,
+            # so two databases in one parent cannot delete each other's bytes.
+            self._blob_namespace = (
+                "db-" + hashlib.sha256(os.fsencode(str(self.db_path))).hexdigest()[:16]
+            )
+            self.blobs_dir = self.db_path.parent / "blobs" / self._blob_namespace
+        else:
+            self._blob_namespace = ""
+            self.blobs_dir = self.state_dir / "blobs"
         self._fts_ok: bool | None = None
 
     # Contained state-directory access
@@ -202,6 +213,17 @@ class WorkspaceStore:
         except ValueError:
             return parent, []
         return self.root, [p for p in rel.parts if p not in ("", ".")]
+
+    def _blob_root_parts(self) -> tuple[Path, list[str]]:
+        """(anchor, parts) for this database's exclusive blob root."""
+        anchor, parts = self._anchor_parts()
+        if not self._custom_db:
+            return anchor, parts + ["blobs"]
+        return anchor, parts + ["blobs", self._blob_namespace]
+
+    def _open_blob_root(self, *, create: bool) -> int:
+        anchor, parts = self._blob_root_parts()
+        return self._open_contained_dir(anchor, parts, create=create)
 
     def _open_contained_dir(self, anchor: Path, parts: list[str], *, create: bool) -> int:
         """Dirfd for anchor/parts, O_NOFOLLOW per component below anchor."""
@@ -256,17 +278,11 @@ class WorkspaceStore:
                 raise CorruptStoreError(f"state database is not a regular file: {name}")
 
     def _open_blob_subdir(self, digest: str, *, create: bool) -> int:
-        state_fd = self._state_dir_fd(create=create)
-        try:
-            blobs_fd = self._open_subdir(state_fd, "blobs", create=create)
-        except BaseException:
-            os.close(state_fd)
-            raise
+        blobs_fd = self._open_blob_root(create=create)
         try:
             return self._open_subdir(blobs_fd, digest[:2], create=create)
         finally:
             os.close(blobs_fd)
-            os.close(state_fd)
 
     # Connections
     @contextmanager
@@ -1014,27 +1030,54 @@ class WorkspaceStore:
                 raise
         return digest
 
-    def get_blob(self, digest: str) -> bytes | None:
-        try:
-            self.blob_path(digest)  # digest format validation
-            sub_fd = self._open_blob_subdir(digest, create=False)
-        except (OSError, ValueError):
-            return None
+    def _read_blob_file(self, sub_fd: int, digest: str) -> bytes | None:
         try:
             fd = os.open(
                 digest,
                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
                 dir_fd=sub_fd,
             )
-            with os.fdopen(fd, "rb") as handle:
-                data = handle.read()
         except OSError:
             return None
-        finally:
-            os.close(sub_fd)
-        if hashlib.sha256(data).hexdigest() != digest:
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
+        return data if hashlib.sha256(data).hexdigest() == digest else None
+
+    def _open_legacy_blob_subdir(self, digest: str) -> int | None:
+        """Read-only view of the pre-namespace shared blob layout, if any."""
+        if not self._custom_db:
             return None
-        return data
+        anchor, parts = self._anchor_parts()
+        try:
+            return self._open_contained_dir(anchor, parts + ["blobs", digest[:2]], create=False)
+        except OSError:
+            return None
+
+    def get_blob(self, digest: str) -> bytes | None:
+        try:
+            self.blob_path(digest)  # digest format validation
+        except ValueError:
+            return None
+        try:
+            sub_fd = self._open_blob_subdir(digest, create=False)
+        except OSError:
+            sub_fd = None
+        if sub_fd is not None:
+            try:
+                data = self._read_blob_file(sub_fd, digest)
+            finally:
+                os.close(sub_fd)
+            if data is not None:
+                return data
+        # Legacy custom layouts kept blobs in the shared parent directory.
+        # Reading is safe (the digest is verified); cleanup never touches it.
+        legacy_fd = self._open_legacy_blob_subdir(digest)
+        if legacy_fd is None:
+            return None
+        try:
+            return self._read_blob_file(legacy_fd, digest)
+        finally:
+            os.close(legacy_fd)
 
     def blob_expires_at(self, digest: str) -> float | None:
         self.ensure_schema()
@@ -1125,11 +1168,7 @@ class WorkspaceStore:
         return [str(row["digest"]) for row in rows]
 
     def _blobs_dir_fd(self, *, create: bool) -> int:
-        state_fd = self._state_dir_fd(create=create)
-        try:
-            return self._open_subdir(state_fd, "blobs", create=create)
-        finally:
-            os.close(state_fd)
+        return self._open_blob_root(create=create)
 
     def _scan_orphan_blobs(self, conn: sqlite3.Connection, *, limit: int) -> list[str]:
         """Managed blob files with no association row, bounded by `limit`.
@@ -1392,7 +1431,7 @@ class WorkspaceStore:
         self._fts_ok = None  # the FTS tables are gone with the database
         state = self.db_path.parent
         anchor, parts = self._anchor_parts()
-        if parts:
+        if not self._custom_db:
             try:
                 parent_fd = self._open_contained_dir(anchor, parts[:-1], create=False)
             except FileNotFoundError:
@@ -1414,29 +1453,17 @@ class WorkspaceStore:
             finally:
                 os.close(parent_fd)
             return
-        # Custom db_path outside the workspace: the state dir is shared with
-        # unrelated files, so only Terse-owned artifacts are removed,
-        # dirfd-relatively, and the anchor itself is never removed.
+        # Custom db_path: the parent may hold unrelated files and other
+        # databases. Remove only this database's exclusive blob namespace and
+        # its database files; never clear or remove the parent.
         try:
-            state_fd = os.open(state, self._DIR_FLAGS)
+            state_fd = self._open_contained_dir(anchor, parts, create=False)
         except FileNotFoundError:
             return
         except OSError as exc:
-            raise CorruptStoreError(f"symlinked state directory refused: {state}") from exc
+            raise CorruptStoreError(f"symlinked state path refused: {exc}") from exc
         try:
-            try:
-                blobs_fd = self._open_subdir(state_fd, "blobs", create=False)
-            except FileNotFoundError:
-                blobs_fd = None
-            except OSError:
-                blobs_fd = None  # tampered blobs entry: never followed
-            if blobs_fd is not None:
-                try:
-                    self._clear_dir_contents(blobs_fd)
-                finally:
-                    os.close(blobs_fd)
-                with suppress(OSError):
-                    os.rmdir("blobs", dir_fd=state_fd)
+            self._clear_owned_blob_root()
             for suffix in ("", "-wal", "-shm", "-journal"):
                 name = self.db_path.name + suffix
                 try:
@@ -1447,3 +1474,41 @@ class WorkspaceStore:
                     os.unlink(name, dir_fd=state_fd)
         finally:
             os.close(state_fd)
+
+    def _clear_owned_blob_root(self) -> None:
+        """Remove this database's blob namespace only; never a shared one."""
+        anchor, parts = self._blob_root_parts()
+        try:
+            parent_fd = self._open_contained_dir(anchor, parts[:-1], create=False)
+        except FileNotFoundError:
+            return
+        except OSError:
+            return  # tampered container: refuse rather than recurse
+        try:
+            try:
+                fd = os.open(parts[-1], self._DIR_FLAGS, dir_fd=parent_fd)
+            except FileNotFoundError:
+                fd = -1
+            except OSError:
+                fd = -1  # symlinked namespace: never followed
+            if fd >= 0:
+                try:
+                    self._clear_dir_contents(fd)
+                finally:
+                    os.close(fd)
+                with suppress(OSError):
+                    os.rmdir(parts[-1], dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+        # Remove the container only when it is empty; a legacy shard or an
+        # unrelated file keeps it (and is never touched).
+        if len(parts) >= 2:
+            try:
+                anchor_fd = os.open(anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            except OSError:
+                return
+            try:
+                with suppress(OSError):
+                    os.rmdir(parts[0], dir_fd=anchor_fd)
+            finally:
+                os.close(anchor_fd)

@@ -1,0 +1,40 @@
+{
+ "mutations": {
+  "contradictory_verdicts": {
+   "expected": "contradictory verdicts",
+   "rejected": true
+  },
+  "dangling_dependency": {
+   "expected": "dangling dependency",
+   "rejected": true
+  },
+  "duplicate_evidence": {
+   "expected": "duplicate evidence id",
+   "rejected": true
+  },
+  "fabricated_pass": {
+   "expected": "selector did not resolve",
+   "rejected": true
+  },
+  "missing_supplemental": {
+   "expected": "missing mandatory case",
+   "rejected": true
+  },
+  "removed_case": {
+   "expected": "missing cases",
+   "rejected": true
+  },
+  "stale_artifact_hash": {
+   "expected": "stale artifact hash",
+   "rejected": true
+  },
+  "swapped_evidence": {
+   "expected": "selector did not resolve",
+   "rejected": true
+  },
+  "transitive_invalidation": {
+   "expected": "fabricated PASS over invalid",
+   "rejected": true
+  }
+ }
+}

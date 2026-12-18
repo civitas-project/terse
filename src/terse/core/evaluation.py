@@ -89,6 +89,11 @@ def normalize_event_total(event: UsageEvent) -> int | None:
     validate_usage(event)
     if event.provenance == "unavailable":
         return None
+    if event.total_tokens is not None:
+        # The provider total is authoritative: it may include categories the
+        # provider did not break out, and must never be replaced by a partial
+        # component sum. usage_problems already rejected a total below them.
+        return event.total_tokens
     if (
         event.input_tokens
         or event.output_tokens
@@ -102,7 +107,7 @@ def normalize_event_total(event: UsageEvent) -> int | None:
         if not event.reasoning_subset_of_output:
             total += event.reasoning_tokens
         return total
-    return event.total_tokens
+    return None
 
 
 @dataclass(frozen=True)
@@ -112,6 +117,7 @@ class Aggregation:
     missing: int
     estimated: int
     duplicates_removed: int
+    conflicts: int = 0
 
     @property
     def coverage(self) -> float:
@@ -125,22 +131,52 @@ class Aggregation:
 
 
 def aggregate_attempts(events: list[UsageEvent] | tuple[UsageEvent, ...]) -> Aggregation:
-    """Deduplicate streaming snapshots by (provider, request_id), keep largest.
+    """Deduplicate streaming snapshots by (provider, request_id, attempt_id).
 
-    Every distinct request counts once, including failed attempts.
+    Every distinct request counts once, including failed attempts. A measured
+    snapshot always wins over an unavailable one (an explicit zero is a
+    measurement, not an absence); among measured snapshots the largest
+    cumulative total wins. Equal totals with different attribution are
+    reported as conflicts instead of being silently merged.
     """
     best: dict[tuple[str, str, str], UsageEvent] = {}
     duplicates = 0
+    conflicts = 0
     for event in events:
         key = (event.provider, event.request_id, event.attempt_id)
-        if key in best:
-            duplicates += 1
-            prev_total = normalize_event_total(best[key]) or 0
-            new_total = normalize_event_total(event) or 0
-            if new_total > prev_total:
-                best[key] = event
-        else:
+        previous = best.get(key)
+        if previous is None:
             best[key] = event
+            continue
+        duplicates += 1
+        previous_total = normalize_event_total(previous)
+        new_total = normalize_event_total(event)
+        if (
+            previous_total is None
+            and new_total is not None
+            or new_total is not None
+            and (previous_total is None or new_total > previous_total)
+        ):
+            best[key] = event
+        elif (
+            previous_total is not None
+            and new_total == previous_total
+            and (
+                previous.input_tokens,
+                previous.output_tokens,
+                previous.other_tokens,
+                previous.cached_input_tokens,
+                previous.reasoning_tokens,
+            )
+            != (
+                event.input_tokens,
+                event.output_tokens,
+                event.other_tokens,
+                event.cached_input_tokens,
+                event.reasoning_tokens,
+            )
+        ):
+            conflicts += 1
     total = 0
     counted = 0
     missing = 0
@@ -160,6 +196,7 @@ def aggregate_attempts(events: list[UsageEvent] | tuple[UsageEvent, ...]) -> Agg
         missing=missing,
         estimated=estimated,
         duplicates_removed=duplicates,
+        conflicts=conflicts,
     )
 
 

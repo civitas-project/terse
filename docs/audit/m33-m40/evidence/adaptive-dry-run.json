@@ -1,0 +1,108 @@
+{
+  "arms": {
+    "adaptive": {
+      "accepted": 2,
+      "accepted_attempted": 0.5,
+      "accepted_completed": 0.5,
+      "attempts": 4,
+      "cached_input_tokens": 80,
+      "completed": 4,
+      "correctness": 0.5,
+      "duplicate_usage_events_removed": 2,
+      "failed": 0,
+      "full_total_tokens": 200,
+      "logical_tasks": 4,
+      "missing_usage": 0,
+      "output_tokens": 40,
+      "provider_input_tokens": 160,
+      "reasoning_tokens": 0,
+      "tokens_per_accepted": 100.0,
+      "total_tokens": 200,
+      "usage_conflicts": 0,
+      "usage_coverage": 1.0,
+      "usage_events": 2
+    },
+    "legacy": {
+      "accepted": 2,
+      "accepted_attempted": 0.5,
+      "accepted_completed": 0.5,
+      "attempts": 4,
+      "cached_input_tokens": 80,
+      "completed": 4,
+      "correctness": 0.5,
+      "duplicate_usage_events_removed": 2,
+      "failed": 0,
+      "full_total_tokens": 240,
+      "logical_tasks": 4,
+      "missing_usage": 0,
+      "output_tokens": 40,
+      "provider_input_tokens": 200,
+      "reasoning_tokens": 0,
+      "tokens_per_accepted": 120.0,
+      "total_tokens": 240,
+      "usage_conflicts": 0,
+      "usage_coverage": 1.0,
+      "usage_events": 2
+    }
+  },
+  "config": {
+    "cache_policy": "provider-default",
+    "model": "",
+    "provider": "opencode",
+    "seed": 7,
+    "transport": "oneshot",
+    "trials": 2,
+    "workspace": "."
+  },
+  "evaluator": {
+    "response_contract": "rows-v1",
+    "version": "2"
+  },
+  "kind": "adaptive-live-eval",
+  "live": false,
+  "note": "synthetic plumbing only; provider savings and task quality unverified until an authorized live run",
+  "paired": {
+    "adaptive_cheaper_pairs": 4,
+    "correctness_delta": 0,
+    "correctness_pairs": 4,
+    "median_total_delta": -20.0,
+    "median_total_delta_ci95": [
+      -20.0,
+      -20.0
+    ],
+    "pairs": 4,
+    "regressed_pairs": 0,
+    "unmatched_or_missing": []
+  },
+  "tasks": [
+    {
+      "records": [
+        {
+          "line": 0,
+          "numbers": {
+            "n": {
+              "category": "float",
+              "lexeme": "1e-400"
+            }
+          },
+          "path": "pkg/report.py",
+          "symbol": "render_report"
+        }
+      ],
+      "response_contract": "rows-v1",
+      "task_id": "numeric"
+    },
+    {
+      "records": [
+        {
+          "line": null,
+          "numbers": {},
+          "path": "pkg/reporting.py",
+          "symbol": "render_report"
+        }
+      ],
+      "response_contract": "rows-v1",
+      "task_id": "attribution"
+    }
+  ]
+}

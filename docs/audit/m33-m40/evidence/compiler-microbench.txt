@@ -1,0 +1,61 @@
+{
+  "kind": "terse-compiler-microbench",
+  "note": "deterministic fixture commands; no model request is made",
+  "scope": "interceptor_observed_request",
+  "tasks": {
+    "investigate-failure": {
+      "action": "transform",
+      "byte_reduction": 3666,
+      "command": "python3 -m pytest -v test_alloc.py .",
+      "exit_code": 1,
+      "omitted_lines": 56,
+      "original_bytes": 4206,
+      "original_token_estimate": 1052,
+      "recovery_verified": true,
+      "reduced_bytes": 540,
+      "reduced_token_estimate": 135,
+      "suite": "efficiency"
+    },
+    "multi-file-refactor": {
+      "action": "epoch_compaction",
+      "byte_reduction": 4622,
+      "compacted_slots": 2,
+      "integrity_ok": true,
+      "original_bytes": 9449,
+      "original_token_estimate": 2363,
+      "recovery_verified": true,
+      "reduced_bytes": 4827,
+      "reduced_token_estimate": 1207,
+      "suite": "efficiency"
+    },
+    "recover-evidence": {
+      "action": "transform",
+      "byte_reduction": 5189,
+      "command": "python3 -m pytest -v test_suite.py .",
+      "exit_code": 1,
+      "omitted_lines": 75,
+      "original_bytes": 5883,
+      "original_token_estimate": 1471,
+      "query_evidence_preserved": true,
+      "recovery_verified": true,
+      "reduced_bytes": 694,
+      "reduced_token_estimate": 174,
+      "suite": "integrity"
+    },
+    "verbose-test-fix": {
+      "action": "transform",
+      "byte_reduction": 16785,
+      "command": "python3 -m pytest -v tests/test_calc_engine.py",
+      "exit_code": 1,
+      "omitted_lines": 200,
+      "original_bytes": 17762,
+      "original_token_estimate": 4441,
+      "recovery_verified": true,
+      "reduced_bytes": 977,
+      "reduced_token_estimate": 245,
+      "suite": "efficiency"
+    }
+  },
+  "verified_task_level_consumption": false
+}
+

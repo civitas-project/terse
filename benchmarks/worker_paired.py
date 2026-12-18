@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import itertools
 import json
@@ -159,8 +160,16 @@ exec "{python}" "$@"
 
 def _versions() -> dict[str, Any]:
     bun = shutil.which("bun")
-    diff = subprocess.run(["git", "diff", "HEAD"], cwd=REPO, capture_output=True).stdout
-    status = subprocess.run(["git", "status", "--porcelain"], cwd=REPO, capture_output=True).stdout
+    # Identity covers measured code, tests and build configuration only.
+    # Audit evidence written while the run is in progress must not change the
+    # digest of the tree that was measured (no self-referential hash).
+    scope = ("src", "benchmarks", "tests", "pyproject.toml", "uv.lock")
+    diff = subprocess.run(
+        ["git", "diff", "HEAD", "--", *scope], cwd=REPO, capture_output=True
+    ).stdout
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--", *scope], cwd=REPO, capture_output=True
+    ).stdout
     return {
         "terse_head": subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True
@@ -534,11 +543,38 @@ def _pytest_evidence(source: str, visible: str) -> bool:
     return True
 
 
+_SOURCE_OMISSION = re.compile(
+    r"^\s*(?:terse-filtered:.*"
+    r"|.*?\b(\d+) (?:passing/verbose |verbose )?lines? omitted\b.*"
+    r"|\[\.\.\. (\d+) lines? omitted.*\])$"
+)
+
+
 def _source_evidence(source: str, visible: str) -> bool:
-    symbols = re.findall(r"def (helper_\d+)\(", source)
-    if not all(symbol in visible for symbol in symbols):
+    """Ordered, verbatim binding of every source line to the visible text.
+
+    A line may only be absent when the transformation contract replaced it by
+    an explicit omission marker (or terse's own header). Reordered, swapped or
+    re-indented content is rejected even when every line exists somewhere.
+    """
+    expected = [line for line in source.splitlines() if line.strip()]
+    index = 0
+    for candidate in visible.splitlines():
+        if index < len(expected) and candidate == expected[index]:
+            index += 1
+            continue
+        marker = _SOURCE_OMISSION.match(candidate)
+        if marker is not None:
+            count = marker.group(1) or marker.group(2)
+            if count is not None:
+                index += int(count)
+                if index > len(expected):
+                    return False
+            continue
+        if not candidate.strip():
+            continue
         return False
-    return all(line in visible for line in source.splitlines() if line.strip())
+    return index == len(expected)
 
 
 def _paths_evidence(source: str, visible: str) -> bool:
@@ -1079,18 +1115,60 @@ def _finite(value: Any) -> bool:
     )
 
 
+def _count(value: Any) -> bool:
+    """Counts are nonnegative integers; booleans and fractions are not counts."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+@functools.cache
+def _revision_exists(revision: str) -> bool:
+    """A revision identity is real only when the local object store has it."""
+    result = subprocess.run(
+        ["git", "cat-file", "-e", f"{revision}^{{commit}}"],
+        cwd=REPO,
+        capture_output=True,
+    )
+    return result.returncode == 0
+
+
+def _versions_problems(versions: Any) -> list[str]:
+    problems: list[str] = []
+    if not isinstance(versions, dict):
+        return ["missing versions section"]
+    required = {"terse_head", "diff_digest", "python", "uv", "bun", "host", "cpu", "seed"}
+    missing = sorted(required - set(versions))
+    if missing:
+        problems.append(f"versions missing {', '.join(missing)}")
+    unexpected = sorted(set(versions) - required)
+    if unexpected:
+        problems.append(f"versions has unexpected {', '.join(unexpected)}")
+    revision = versions.get("terse_head")
+    if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        problems.append("terse_head is not a 40-hex revision")
+    elif not _revision_exists(revision):
+        problems.append(f"terse_head {revision[:12]}… does not resolve in this repository")
+    digest = versions.get("diff_digest")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        problems.append("diff_digest is not a 64-hex digest")
+    seed = versions.get("seed")
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed != SEED:
+        problems.append(f"seed {seed!r} is not the frozen run-plan seed {SEED}")
+    for key in ("python", "uv", "bun", "host", "cpu"):
+        value = versions.get(key)
+        if not isinstance(value, str) or not value.strip():
+            problems.append(f"versions {key} is missing or malformed")
+    return problems
+
+
 def _summary_problems(scope: str, label: str, summary: Any) -> tuple[list[str], list[str]]:
     """Return (integrity, malformed) problems for one measured arm summary."""
     integrity: list[str] = []
     malformed: list[str] = []
     if not isinstance(summary, dict):
         return integrity, [f"{scope}/{label}: missing arm summary"]
-    numeric = (
+    counts = (
         "requests",
         "unique_keys",
-        "p50_ms",
-        "p95_ms",
-        "fallback_rate",
         "transforms_expected",
         "transforms_verified",
         "recovery_checked",
@@ -1099,16 +1177,32 @@ def _summary_problems(scope: str, label: str, summary: Any) -> tuple[list[str], 
         "probes",
         "probes_ok",
     )
-    for field in numeric:
+    for field in counts:
         value = summary.get(field)
-        if not _finite(value):
-            malformed.append(f"{scope}/{label}: missing or malformed {field}")
-        elif value < 0:
+        if _count(value):
+            continue
+        if isinstance(value, int) and not isinstance(value, bool) and value < 0:
             malformed.append(f"{scope}/{label}: negative {field}")
+        else:
+            malformed.append(f"{scope}/{label}: missing or malformed {field}")
+    for field in ("p50_ms", "p95_ms"):
+        value = summary.get(field)
+        if not _finite(value) or value < 0:
+            malformed.append(f"{scope}/{label}: missing or malformed {field}")
+    fallback = summary.get("fallback_rate")
+    if not _finite(fallback) or not 0 <= fallback <= 1:
+        malformed.append(f"{scope}/{label}: fallback_rate outside [0, 1]")
+    for field in ("visible_meaning_failed", "visible_meaning_unproven"):
+        value = summary.get(field)
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            malformed.append(f"{scope}/{label}: missing or malformed {field}")
+    outcomes = summary.get("outcomes")
+    if not isinstance(outcomes, dict) or not outcomes:
+        malformed.append(f"{scope}/{label}: missing outcomes")
+    elif any(not isinstance(name, str) or not _count(value) for name, value in outcomes.items()):
+        malformed.append(f"{scope}/{label}: malformed outcomes")
     if malformed:
         return integrity, malformed
-    if summary["fallback_rate"] > 1:
-        malformed.append(f"{scope}/{label}: fallback_rate outside [0, 1]")
     if summary["p50_ms"] > summary["p95_ms"]:
         malformed.append(f"{scope}/{label}: p50_ms above p95_ms (inconsistent percentiles)")
     if summary["transforms_verified"] > summary["transforms_expected"]:
@@ -1119,6 +1213,19 @@ def _summary_problems(scope: str, label: str, summary: Any) -> tuple[list[str], 
         integrity.append(f"{scope}/{label}: more probes succeeded than ran")
     if summary["transforms_verified"] != summary["transforms_expected"]:
         integrity.append(f"{scope}/{label}: expected transform did not succeed")
+    # One recovery verdict per required transformation: a single check can
+    # never cover a whole batch, and verified must equal checked.
+    if summary["recovery_checked"] != summary["transforms_expected"]:
+        integrity.append(
+            f"{scope}/{label}: recovery checked {summary['recovery_checked']} of "
+            f"{summary['transforms_expected']} expected transforms"
+        )
+    if summary["recovery_verified"] != summary["recovery_checked"]:
+        integrity.append(f"{scope}/{label}: unverified transform")
+    if summary["transformed"] > summary["requests"]:
+        integrity.append(f"{scope}/{label}: more transforms than requests")
+    if summary["transforms_expected"] > summary["requests"]:
+        integrity.append(f"{scope}/{label}: more expected transforms than requests")
     if summary["requests"] <= 0:
         malformed.append(f"{scope}/{label}: no measured requests")
     if summary.get("unique_keys") != summary["requests"]:
@@ -1137,11 +1244,13 @@ def _summary_problems(scope: str, label: str, summary: Any) -> tuple[list[str], 
         integrity.append(f"{scope}/{label}: expected transform did not succeed")
     if summary.get("transformed", 0) > 0 and summary.get("recovery_checked", 0) == 0:
         integrity.append(f"{scope}/{label}: unverified transform")
-    if summary.get("recovery_checked", 0) != summary.get("recovery_verified", 0):
-        integrity.append(f"{scope}/{label}: unverified transform")
-    outcomes = summary.get("outcomes") or {}
-    if outcomes.get("error"):
-        integrity.append(f"{scope}/{label}: {outcomes['error']} failed request(s)")
+    if isinstance(outcomes, dict):
+        if sum(outcomes.values()) != summary["requests"]:
+            integrity.append(f"{scope}/{label}: outcomes do not reconcile with requests")
+        if summary["transforms_expected"] > 0 and outcomes.get("success", 0) <= 0:
+            integrity.append(f"{scope}/{label}: no successful request despite expected transforms")
+        if outcomes.get("error"):
+            integrity.append(f"{scope}/{label}: {outcomes['error']} failed request(s)")
     return integrity, malformed
 
 
@@ -1175,20 +1284,31 @@ def qualification(
             f"report schema version {report.get('schema_version')!r}: request-level evidence "
             "required; old reports cannot be promoted retroactively"
         )
+    if report.get("kind") != "worker-paired-benchmark":
+        insufficient.append(f"unexpected report kind {report.get('kind')!r}")
     if report.get("evidence_kind") != "measured":
         insufficient.append("synthetic-only evidence cannot qualify a default")
     versions = report.get("versions")
+    insufficient.extend(_versions_problems(versions))
     digest = versions.get("diff_digest") if isinstance(versions, dict) else None
-    if not isinstance(digest, str) or not digest:
-        insufficient.append("missing candidate digest in versions")
-    elif expected_digest is not None and digest != expected_digest:
+    if (
+        isinstance(digest, str)
+        and digest
+        and expected_digest is not None
+        and digest != expected_digest
+    ):
         insufficient.append(
             f"stale candidate digest {digest[:12]}…: the report was not produced by this checkout"
         )
+    input_bytes = report.get("input_bytes")
+    if not isinstance(input_bytes, dict) or set(input_bytes) != set(REQUIRED_WORKLOADS):
+        insufficient.append("input_bytes does not identify every required workload")
+    elif any(not _count(value) or value <= 0 for value in input_bytes.values()):
+        insufficient.append("input_bytes contains a malformed identity")
     if quick:
         insufficient.append("quick run cannot qualify a default")
     pairs = report.get("pairs")
-    if not isinstance(pairs, int) or pairs < MIN_PAIRS:
+    if not isinstance(pairs, int) or isinstance(pairs, bool) or pairs < MIN_PAIRS:
         insufficient.append(f"fewer than {MIN_PAIRS} matched pairs: {pairs!r}")
 
     workloads = report.get("workloads")
@@ -1232,7 +1352,12 @@ def qualification(
         sequential = entry.get("sequential") or {}
         oneshot = sequential.get("oneshot") or {}
         worker = sequential.get("worker") or {}
-        if not (_finite(oneshot.get("p50_ms")) and _finite(worker.get("p50_ms"))):
+        if not (
+            _finite(oneshot.get("p50_ms"))
+            and _finite(worker.get("p50_ms"))
+            and _finite(oneshot.get("p95_ms"))
+            and _finite(worker.get("p95_ms"))
+        ):
             continue
         if worker["p50_ms"] < oneshot["p50_ms"]:
             improved += 1
@@ -1354,6 +1479,8 @@ def qualification(
             f"{transport_name}:legacy", f"mixed/{scenario}", summary
         )
         if isinstance(summary, dict):
+            if summary.get("probes") != 1:
+                integrity.append(f"mixed/{scenario}: planned probe missing")
             if summary.get("probes_ok") != summary.get("probes"):
                 integrity.append(f"mixed/{scenario}: probe after the burst did not succeed")
             if summary.get("oversized_unchanged") is not True:
@@ -1436,6 +1563,20 @@ def _dedupe(reasons: list[str]) -> list[str]:
 def qualification_reasons(report: dict[str, Any], *, quick: bool = False) -> list[str]:
     """Flattened reasons from the versioned qualification report."""
     return qualification(report, quick=quick)["reasons"]
+
+
+def verdict_exit_code(qualification_report: dict[str, Any], *, quick: bool) -> int:
+    """CLI verdict: a data-collection run is 0; a full run must be fully qualified.
+
+    A report that is printed but not qualified can never look like success to a
+    caller that only inspects the exit status.
+    """
+    if quick:
+        return 0
+    configurations = qualification_report.get("configurations") or {}
+    if not configurations:
+        return 1
+    return 0 if all(entry.get("status") == "qualified" for entry in configurations.values()) else 1
 
 
 def _hook_runs(
@@ -1631,7 +1772,7 @@ def main(argv: list[str] | None = None) -> int:
 
     text = _serialize_report(report)
     print(text)
-    return 0
+    return verdict_exit_code(report["qualification"], quick=args.quick)
 
 
 if __name__ == "__main__":

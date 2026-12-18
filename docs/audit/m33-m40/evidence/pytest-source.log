@@ -1,0 +1,21 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /home/da578/Documents/Projects/Python/terse-m33-m40/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /home/da578/Documents/Projects/Python/terse-m33-m40
+configfile: pyproject.toml
+plugins: platformdirs-4.14.9, anyio-4.16.0, hypothesis-6.170.33, cov-7.1.0
+collecting ... collected 10 items
+
+tests/test_source_evidence_contract.py::test_unchanged_source_is_accepted PASSED [ 10%]
+tests/test_source_evidence_contract.py::test_swapped_return_bodies_are_rejected PASSED [ 20%]
+tests/test_source_evidence_contract.py::test_equal_token_swap_is_rejected_by_comment_ownership PASSED [ 30%]
+tests/test_source_evidence_contract.py::test_repeated_return_in_different_scopes_is_rejected PASSED [ 40%]
+tests/test_source_evidence_contract.py::test_reordered_blocks_are_rejected PASSED [ 50%]
+tests/test_source_evidence_contract.py::test_altered_indentation_is_rejected PASSED [ 60%]
+tests/test_source_evidence_contract.py::test_missing_evidence_is_rejected PASSED [ 70%]
+tests/test_source_evidence_contract.py::test_correct_original_with_wrong_visible_body_is_rejected PASSED [ 80%]
+tests/test_source_evidence_contract.py::test_valid_reductions_with_contract_markers_are_accepted PASSED [ 90%]
+tests/test_source_evidence_contract.py::test_numeric_json_control_stays_typed PASSED [100%]
+
+============================== 10 passed in 0.39s ==============================

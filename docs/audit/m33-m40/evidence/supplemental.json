@@ -1,0 +1,33 @@
+{
+ "pass_through": {
+  "pass_action": "pass",
+  "pass_digest": "0c3ecd2c55ff5a59137b1a76555c87cfc8f0a06da8dacf55355bea5c0f0667b9",
+  "pass_identity": true,
+  "pass_no_blob": true,
+  "transform_action": "transform",
+  "transform_exact_recovery": true,
+  "transform_has_blob": true
+ },
+ "prior_versions": {
+  "all_exact": true,
+  "intervening_edits": 2,
+  "ref_stable": true,
+  "versions": [
+   {
+    "edit": 0,
+    "exact": true,
+    "status": "ok"
+   },
+   {
+    "edit": 1,
+    "exact": true,
+    "status": "ok"
+   },
+   {
+    "edit": 2,
+    "exact": true,
+    "status": "ok"
+   }
+  ]
+ }
+}

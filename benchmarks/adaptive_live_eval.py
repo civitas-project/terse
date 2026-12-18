@@ -271,11 +271,16 @@ def _attempt_events(usage: UsageEvent | tuple[UsageEvent, ...]) -> tuple[UsageEv
 
 
 def _attempt_completed(events: tuple[UsageEvent, ...]) -> bool:
-    return any(event.outcome == "success" for event in events)
+    """The terminal request decides: an earlier success cannot hide a later
+    incomplete, cancelled or failed request in the same attempt."""
+    return bool(events) and events[-1].outcome == "success"
 
 
 def _arm_total(attempts: list[Attempt]) -> int | None:
-    totals = [normalize_event_total(event) for a in attempts for event in a.usage]
+    # Snapshots of one billed attempt collapse by its real identity first;
+    # distinct requests and retries (different attempt IDs) stay separate.
+    deduped, _duplicates = _dedupe_usage([event for a in attempts for event in a.usage])
+    totals = [normalize_event_total(event) for event in deduped]
     if not totals or any(total is None for total in totals):
         return None
     return sum(total for total in totals if total is not None)
@@ -470,7 +475,11 @@ def _event_total(event: UsageEvent) -> int | None:
 
 
 def _dedupe_usage(events: list[UsageEvent]) -> tuple[list[UsageEvent], int]:
-    """Every billed attempt exactly once: key (provider, request, attempt)."""
+    """Every billed attempt exactly once: key (provider, request, attempt).
+
+    A measured snapshot wins over an unavailable one (an explicit zero is a
+    measurement); among measured snapshots the largest cumulative total wins.
+    """
     best: dict[tuple[str, str, str], UsageEvent] = {}
     duplicates = 0
     for event in events:
@@ -480,7 +489,9 @@ def _dedupe_usage(events: list[UsageEvent]) -> tuple[list[UsageEvent], int]:
             best[key] = event
             continue
         duplicates += 1
-        if (normalize_event_total(event) or 0) > (normalize_event_total(previous) or 0):
+        previous_total = normalize_event_total(previous)
+        new_total = normalize_event_total(event)
+        if new_total is not None and (previous_total is None or new_total > previous_total):
             best[key] = event
     return list(best.values()), duplicates
 
@@ -509,6 +520,7 @@ def summarize(attempts: list[Attempt]) -> dict[str, Any]:
         "correctness": round(len(accepted) / len(completed), 4) if completed else None,
         "usage_events": len(deduped),
         "duplicate_usage_events_removed": duplicates,
+        "usage_conflicts": aggregation.conflicts,
         "usage_coverage": round(aggregation.coverage, 4),
         "provider_input_tokens": sum(event.input_tokens for event in deduped),
         "cached_input_tokens": sum(event.cached_input_tokens for event in deduped),

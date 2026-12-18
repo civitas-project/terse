@@ -47,6 +47,7 @@ def _summary(
         "recovery_verified": transformed,
         "recovery_failed": [],
         "visible_meaning_failed": [],
+        "visible_meaning_unproven": [],
         "unexpected_fallbacks": [],
         "unexpected_transforms": [],
         "missing_originals": [],
@@ -63,6 +64,11 @@ def _summary(
 
 def _report() -> dict[str, Any]:
     pairs = 30
+    import subprocess
+
+    revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=True
+    ).stdout.strip()
     workloads: dict[str, Any] = {}
     for name in BENCH.REQUIRED_WORKLOADS:
         per_run = ({"near_limit": 3, "large_unicode": 10}.get(name, 20) - 1) * pairs
@@ -112,6 +118,7 @@ def _report() -> dict[str, Any]:
     sustained = _summary(requests=200, p50=16.0, p95=25.0)
     sustained.update({"process_starts": 1, "rss_growth_kb": 100, "peak_rss_kb": 50_000})
     return {
+        "kind": "worker-paired-benchmark",
         "schema_version": BENCH.QUALIFICATION_SCHEMA_VERSION,
         "evidence_kind": "measured",
         "pairs": pairs,
@@ -131,7 +138,17 @@ def _report() -> dict[str, Any]:
             "execute.after": _summary(requests=5),
             "tool.execute.after": _summary(requests=5),
         },
-        "versions": {"terse_head": "f" * 40, "diff_digest": "d" * 64},
+        "input_bytes": {name: 1000 for name in BENCH.REQUIRED_WORKLOADS},
+        "versions": {
+            "terse_head": revision,
+            "diff_digest": "d" * 64,
+            "python": "3.12.16",
+            "uv": "0.13.9",
+            "bun": "1.4.5",
+            "host": "Linux-x86_64",
+            "cpu": "x86_64",
+            "seed": BENCH.SEED,
+        },
     }
 
 
