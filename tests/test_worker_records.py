@@ -43,6 +43,7 @@ def _record(
     changed: bool = True,
     refs: tuple[str, ...] = (),
     visible: str | None = None,
+    omit_visible: bool = False,
     outcome: str = "success",
     probe: bool = False,
     warmup: bool = False,
@@ -51,6 +52,9 @@ def _record(
     renderer: str = "legacy",
     run: str = "run-0001",
 ) -> dict[str, Any]:
+    if changed and visible is None and not omit_visible:
+        visible = text  # a meaning-preserving reduction unless stated otherwise
+    output = text if not changed else (visible if visible is not None else text + "-out")
     record: dict[str, Any] = {
         "run": run,
         "phase": "sequential",
@@ -64,12 +68,13 @@ def _record(
         "probe": probe,
         "inputSha256": _sha(text),
         "inputBytes": len(text.encode()),
-        "outputSha256": _sha(visible if visible is not None else (text + "-out")),
-        "outputBytes": 10,
+        "outputSha256": _sha(output),
+        "outputBytes": len(output.encode()),
         "latencyMs": 1.0,
         "changed": changed,
         "outcome": outcome,
         "blobCandidates": list(refs),
+        "preexistingBlobCandidates": [],
     }
     if changed and visible is not None:
         record["visibleText"] = visible
@@ -223,6 +228,17 @@ export default {
 };
 """
 
+MARKER_STUB_BRIDGE = r"""
+export default {
+  async setup(ctx: any) {
+    await ctx.tool.hook("execute.after", async (event: any) => {
+      event.result = event.result + "\nterse-filtered: stub";
+    });
+    return async () => {};
+  },
+};
+"""
+
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="bun is required for the TS harness")
 def test_harness_keys_each_record_before_dispatch(tmp_path: Path) -> None:
@@ -254,3 +270,107 @@ def test_harness_keys_each_record_before_dispatch(tmp_path: Path) -> None:
     assert records[0]["latencyMs"] > records[1]["latencyMs"]
     assert all(record["changed"] for record in records)
     assert all(record["outcome"] == "success" for record in records)
+
+
+# -- M25-M32 audit: visible evidence, typed literals and the V1 hook ----------
+
+PYTEST_LOG = (
+    "tests/test_pad.py .....\n" * 3
+    + "FAILED tests/test_a.py::test_alloc - assert 112 == 128\n"
+    + "E       assert 112 == 128\n"
+    + "========================= 1 failed, 3 passed in 0.42s =========================\n"
+)
+
+
+def test_missing_visible_text_is_unproven_not_success() -> None:
+    records = [_record(0, text="A", refs=(REF_A,), omit_visible=True)]
+    _verify(records, ["A"], {REF_A: b"A"})
+    assert records[0]["recovery_ok"] is True
+    assert records[0]["visible_meaning_ok"] is False
+    assert records[0]["visible_meaning_status"] == "UNPROVEN"
+    assert records[0]["visible_meaning_reason"] == "missing-visible-text"
+
+
+@pytest.mark.parametrize(
+    ("good", "bad"),
+    [
+        ('{"n": 1}', '{"n": 42}'),
+        ('{"n": -0}', '{"n": 0}'),
+        ('{"n": 1}', '{"n": true}'),
+        ('{"n": 1.20E+003}', '{"n": 1200}'),
+        ('{"n": 1e-400}', '{"n": 0.0}'),
+        ('{"n": 9007199254740993}', '{"n": 9007199254740992}'),
+    ],
+)
+def test_json_meaning_uses_typed_literal_tokens(good: str, bad: str) -> None:
+    assert BENCH._meaning_ok("precision_json", good.encode(), good, []) is True
+    assert BENCH._meaning_ok("precision_json", good.encode(), bad, []) is False
+
+
+def test_number_cannot_become_a_prefixed_string() -> None:
+    original = '{"rows": [{"n": [1e-400]}]}'
+    assert (
+        BENCH._meaning_ok(
+            "precision_json", original.encode(), '{"rows": [{"n": ["float:1e-400"]}]}', []
+        )
+        is False
+    )
+
+
+def test_failure_identity_and_cause_are_required() -> None:
+    assert BENCH._meaning_ok("verbose_test_failure", PYTEST_LOG.encode(), PYTEST_LOG, []) is True
+    assert BENCH._meaning_ok("verbose_test_failure", PYTEST_LOG.encode(), "FAILED", []) is False
+    assert (
+        BENCH._meaning_ok(
+            "verbose_test_failure", PYTEST_LOG.encode(), "FAILED tests/test_a.py::test_alloc", []
+        )
+        is False
+    )
+
+
+def test_pass_through_digest_is_checked_against_the_original() -> None:
+    good = _record(0, text="A", changed=False)
+    good["outputSha256"] = _sha("A")
+    bad = _record(1, text="B", changed=False)
+    bad["outputSha256"] = _sha("other")
+    _verify([good, bad], ["A", "B"], {})
+    assert good["visible_meaning_ok"] is True
+    assert bad["visible_meaning_ok"] is False
+
+
+def test_harness_separates_preexisting_from_transform_markers(tmp_path: Path) -> None:
+    fake = "blob:" + "c" * 64
+    work = tmp_path / "work"
+    (work / "bridge").mkdir(parents=True)
+    (work / "bridge" / "index.ts").write_text(MARKER_STUB_BRIDGE)
+    (work / "harness.ts").write_text(BENCH.HARNESS)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    original = f"text with fake {fake}"
+    run = BENCH._run_bridge(
+        work,
+        ws,
+        sys.executable,
+        "oneshot",
+        [original],
+        warmup=0,
+        concurrency=1,
+        wrapper_log=tmp_path / "starts.log",
+        phase="test",
+        workload="stub",
+        trial=0,
+    )
+    record = run["records"][0]
+    assert record["preexistingBlobCandidates"] == [fake]
+    assert record["blobCandidates"] == []
+    seen_refs: list[str] = []
+
+    def recover(ref: str) -> bytes | None:
+        seen_refs.append(ref)
+        return None
+
+    mapping = {BENCH._record_key(record): original.encode()}
+    BENCH._verify_requests(run["records"], mapping, lambda record: "transform", recover)
+    assert fake not in seen_refs  # a pre-existing marker is never a candidate
+    assert record["recovery_reason"] == "missing-marker"
+    assert record["visible_meaning_ok"] is True

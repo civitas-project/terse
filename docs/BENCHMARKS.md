@@ -66,32 +66,28 @@ Terse evaluates token efficiency with matched, apples-to-apples paired runs comp
 
 ## 3. Offline IPC & Renderer Microbenchmark
 
-**Setup:** `uv run python benchmarks/worker_paired.py --pairs 30` on Linux x86_64 (Intel i5-3320M, 4 threads, 11 GiB RAM), Python `3.12.16`, uv `0.13.9`, Bun `1.4.5`, Node `v26.13.1`, fixture seed `1234`. The same harness revision was measured twice: candidate HEAD `f38976f` plus the M17-M24 working diff (`diff_digest 01173266eaff`) and an isolated worktree at baseline `f38976f` (`diff_digest 3ecac947bdfd`; the worktree only carries the identical benchmark script). Later documentation-only edits change the digest but not any measured code path. The real TypeScript bridge runs under Bun against the real Python child with identical inputs and policy per arm; arm order alternates every pair. **No model request is made:** these are latency, byte and memory measurements, not task quality or provider savings. Historical figures measured at `c48cca9`/`a4c88ae` are intentionally not mixed into this table.
+**Setup:** `uv run python benchmarks/worker_paired.py --pairs 30` on Linux x86_64 (Intel i5-3320M, 4 threads, 11 GiB RAM), Python `3.12.16`, uv `0.13.9`, Bun `1.4.5`, Node `v26.13.1`, fixture seed `1234`, measured at candidate HEAD `a678c02` plus the M25-M32 working diff (`diff_digest 1efc5bd0…`, captured when the run started; later changes are documentation and test additions only). The real TypeScript bridge runs under Bun against the real Python child with identical inputs and policy per arm; arm order alternates every pair. **No model request is made:** these are latency, byte and memory measurements, not task quality or provider savings. Historical figures from earlier revisions are intentionally not mixed into this table. The sanitized report is `docs/audit/m25-m32/results/worker_paired-30pairs.json`.
 
-### 3.1 Transport: one-shot vs persistent worker (warm sequential, 30 pairs, 8 workloads, candidate)
+### 3.1 Transport: one-shot vs persistent worker (warm sequential, 30 pairs, 8 workloads)
 
 | Workload | Warm p50 (ms) one-shot → worker | Warm p95 (ms) one-shot → worker | Process starts |
 |---|---|---|---|
-| `short_pass` | `328.98 -> 1.06` | `567.40 -> 3.92` | `600 -> 30` |
-| `verbose_test_failure` | `329.01 -> 19.95` | `413.41 -> 39.36` | `600 -> 30` |
-| `repetitive_rows` | `270.75 -> 6.43` | `397.71 -> 11.39` | `600 -> 30` |
-| `source_snippet` | `276.49 -> 7.64` | `498.13 -> 20.28` | `600 -> 30` |
-| `nested_data` | `269.03 -> 14.14` | `418.79 -> 29.67` | `600 -> 30` |
-| `precision_json` | `260.06 -> 4.48` | `318.86 -> 7.94` | `600 -> 30` |
-| `large_unicode` | `260.22 -> 18.15` | `312.36 -> 31.50` | `300 -> 30` |
-| `near_limit` (~3.5 MiB) | `923.37 -> 859.10` | `1,042.20 -> 1,010.70` | `90 -> 30` |
+| `short_pass` | `285.71 -> 0.89` | `544.58 -> 3.07` | `600 -> 30` |
+| `verbose_test_failure` | `279.18 -> 16.97` | `492.55 -> 28.77` | `600 -> 30` |
+| `repetitive_rows` | `277.72 -> 6.73` | `488.16 -> 16.39` | `600 -> 30` |
+| `source_snippet` | `283.61 -> 6.95` | `369.48 -> 11.33` | `600 -> 30` |
+| `nested_data` | `278.25 -> 15.41` | `499.72 -> 27.05` | `600 -> 30` |
+| `precision_json` | `291.35 -> 4.88` | `469.29 -> 10.75` | `600 -> 30` |
+| `large_unicode` | `302.47 -> 20.70` | `557.00 -> 49.74` | `300 -> 30` |
+| `near_limit` (~3.5 MiB) | `1,092.14 -> 944.61` | `1,300.66 -> 1,257.30` | `90 -> 30` |
 
-- **Baseline vs candidate (`near_limit`, the regression under investigation):** baseline `1,251.94 -> 1,259.89 ms` p50 and `1,387.29 -> 1,579.54 ms` p95; candidate `923.37 -> 859.10 ms` p50 and `1,042.20 -> 1,010.70 ms` p95. The worker-vs-one-shot gap at the large payload was `+0.6% / +13.8%` and is now `-7.0% / -3.0%` (worker faster). The one-shot p50 also fell `-26.2%`, matching the profiling below: the cost was in filtering, not in transport.
-- **Profiling (M21, uninstrumented final timings kept separate):** feeding a 3.5 MiB frame in 4 KiB chunks took `160.66 ms` before and `20.20 ms` after resuming `FrameSplitter` scans where the previous read stopped; at the worker's 64 KiB read size `19.49 -> 15.37 ms`. `filter_tool_output` on the same payload took `503 ms` before and `102 ms` after prefilters that preserve every `looks_sensitive` verdict and skip non-summary lines in the pytest scan. A `cProfile` of the remaining time attributes it to snapshot/storage work and ordinary filtering, not frame parsing.
-- **Small workloads are host-noisy:** the one-shot arm varies run to run (for example `short_pass` p50 `254.02 -> 328.98 ms` between the two revisions, with the worker at `1.06 ms`). No claim is made from those deltas; they cannot flatter the gate because a slower one-shot baseline makes the p95 ratio easier, not harder.
-- **Bursts (8 concurrent, candidate):** warm p50 `verbose_test_failure` `1,086.44 -> 98.21 ms`, `nested_data` `934.56 -> 53.19 ms`, `precision_json` `947.50 -> 26.99 ms`, `near_limit` `3,033.51 -> 1,278.15 ms`.
-- **Sustained run:** `200` requests, `1` process start, p50 `15.35 ms`, p95 `21.57 ms`, peak RSS `69,808 KiB`, RSS growth `1,852 KiB`.
-- **Per-request attribution:** every measured request carries a unique key (`run`, `phase`, `workload`, `trial`, `hook`, `transport`, `renderer`, `ordinal`) assigned before dispatch; counts reconcile exactly (`570/570`, `270/270`, `60/60` unique keys per arm), with zero duplicate or absent IDs. Each changed result's marker was recovered and compared to **that request's** original bytes; zero recovery mismatches. Pass-through results were compared exactly. Warm-ups are recorded separately and excluded from the percentiles.
-- **Exact wire bytes** (stdin + stdout, measured on the Python pipes): worker is smaller whenever a request reduces or carries a large payload (`near_limit` `7,175,248 -> 3,587,854 B`, `nested_data` `37,720 -> 19,090 B`, `precision_json` `18,626 -> 9,543 B`), and slightly larger on tiny pass-throughs because of the ready/shutdown frames (`short_pass` `273 -> 364 B`, `verbose_test_failure` `1,873 -> 2,026 B`).
+- **near_limit:** the worker is faster than one-shot on both percentiles (`-13.5%` p50, `-3.3%` p95). Burst p50: `4,567.83 -> 1,593.39 ms`.
+- **Profiling (kept separate from the final numbers):** feeding a 3.5 MiB frame in 4 KiB chunks took `160.66 ms` before and `20.20 ms` after resuming `FrameSplitter` scans; `filter_tool_output` on the same payload took `503 ms` before and `102 ms` after prefilters that preserve every `looks_sensitive` verdict.
+- **Sustained run:** `200` requests, `1` process start, p50 `14.46 ms`, p95 `30.03 ms`, peak RSS `68,060 KiB`, RSS growth `2,864 KiB`.
+- **Per-request attribution:** every request carries a pre-dispatch key; counts reconcile (`570/570`, `270/270`, `60/60` unique keys per arm) and each changed result's marker was recovered and compared to **that request's** original bytes. Zero recovery mismatches; pass-through results were compared against the parent's own digest of the input. Visible-meaning verdicts are now required: missing text is UNPROVEN, and typed literal tokens reject `-0`/`0`, `1`/`true`, `1.20E+003`/`1200`, `"float:1e-400"`/a number, and swapped owners.
+- **Exact wire bytes** (stdin + stdout): `near_limit` `7,175,248 -> 3,587,854 B`, `nested_data` `37,720 -> 19,090 B`, `precision_json` `18,626 -> 9,543 B`; tiny pass-throughs grow slightly from the ready/shutdown frames (`short_pass` `273 -> 364 B`).
 
-**Qualification (schema v2):** the gate consumes a versioned report plus a manifest of required workloads, phases, arms, renderer scenarios, mixed-burst orders and sustained requests. It requires unique request IDs, reconciled counts, finite metrics, complete arm coverage and measured (never synthetic-only) evidence, and it keeps separate statuses for worker-with-legacy, adaptive on one-shot, adaptive on worker and the combined configuration. A configuration stays unqualified when there is no warm p50 latency improvement, when any workload's worker p95 exceeds one-shot by more than `1.25x`, when the worker fallback rate exceeds one-shot by more than `0.05`, when a sustained run shows more than `2` worker process starts or more than `30,000 KiB` RSS growth, or when a request shows a recovery mismatch, an unverified transform, a lost expected transform, changed visible meaning or a workspace/ownership mismatch. Missing evidence is `insufficient evidence`, never a pass, and old aggregate-only reports cannot be promoted retroactively. Boundary and mutation tests start from a complete passing report and corrupt one field per test (`tests/test_benchmark_qualification.py`).
-
-**Result:** all four configurations pass on the candidate (`qualified`, no reasons), but defaults are unchanged: the worker stays **opt-in** (`transport: "worker"`) and adaptive rendering stays **opt-in** (`adaptiveRendering: true` / `--adaptive-rendering`) pending credible task-quality and cost evidence.
+**Qualification (schema v2):** all four configurations are `qualified` with no reasons on this run: worker with legacy, adaptive on one-shot, adaptive on worker and combined. The gate also requires real V1 `tool.execute.after` and V2 `execute.after` runs (both `2/2` transforms verified here), exact request counts, unique IDs, finite and non-negative metrics, consistent percentiles, no unexpected transform, and matching context-table body association. Defaults are unchanged: worker and adaptive remain **opt-in**.
 
 ### 3.2 Renderer: legacy vs adaptive
 
@@ -101,9 +97,9 @@ Terse evaluates token efficiency with matched, apples-to-apples paired runs comp
 | `precision_json` | `8,388 -> 4,413` (`-3,975`) | `2,097 -> 1,104` (`-993`) | `true` | `true` |
 | all other workloads | unchanged | unchanged | `true` | `true` |
 
-No workload regressed. Through the real bridge (V1/V2 hook, both transports) the four transport/renderer combinations agree: `nested_data` `64,524 -> 38,036 B` and `precision_json` `33,552 -> 17,652 B` for the adaptive arm, with `4/4` per-request recoveries verified and no recovery failures. A real context producer (40 indexed files) renders `12,238 -> 10,505 B` (`3,060 -> 2,627` estimated tokens) with every ref and body still visible. The byte figures are UTF-8 bytes and the token figures are explicitly `bytes/4` estimates; no approved tokenizer is bundled, so exact tokenizer counts and provider usage remain unavailable offline.
+Through the real bridge the four transport/renderer combinations agree: `nested_data` `64,524 -> 38,036 B` and `precision_json` `33,552 -> 17,652 B` for the adaptive arm, with `4/4` per-request recoveries verified. A real context producer (40 indexed files, 16 omitted) renders `12,238 -> 10,505 B` (`3,060 -> 2,627` estimated tokens) with every ref and body visible and each body associated with its own row. Byte figures are UTF-8 bytes; token figures are explicitly `bytes/4` estimates - no approved tokenizer is bundled, so exact tokenizer counts and provider usage remain unavailable offline.
 
-A mixed oversized/normal burst (one 9 MiB request beside three normal ones, in both orders) transforms every normal result, leaves the oversized result unchanged, verifies each recovery, and lets a follow-up probe succeed - on both transports, with no worker restart.
+A mixed oversized/normal burst (one 9 MiB request beside three normal ones, both orders) transforms every normal result, leaves the oversized result unchanged, verifies each recovery, and lets a follow-up probe succeed on both transports with no worker restart.
 
 ---
 

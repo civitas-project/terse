@@ -39,7 +39,7 @@ def _usage(arm: str, total_input: int = 100, outcome: str = "success", tag: str 
         attempt_id=f"a-{arm}{tag}",
         input_tokens=total_input,
         output_tokens=20,
-        cached_input_tokens=40,
+        cached_input_tokens=min(40, total_input),
         outcome=outcome,
     )
 
@@ -422,10 +422,21 @@ def test_live_transport_writes_exact_arm_options(tmp_path: Path) -> None:
         "TERSE_EVAL_MAX_WALL_SECONDS": "5",
     }
     observed = []
+    observed_timeouts = []
+    observed_commands = []
 
-    def executor(command: Any, *, workspace: Path, home: Path, env_extra: Any = None) -> Any:
+    def executor(
+        command: Any,
+        *,
+        workspace: Path,
+        home: Path,
+        env_extra: Any = None,
+        timeout: float | None = None,
+    ) -> Any:
         payload = json.loads((workspace / "opencode.json").read_text())
         observed.append(payload["plugins"][0]["options"])
+        observed_timeouts.append(timeout)
+        observed_commands.append(command)
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     for arm in ("legacy", "adaptive"):
@@ -437,10 +448,14 @@ def test_live_transport_writes_exact_arm_options(tmp_path: Path) -> None:
             config=config,
             options=EVAL.bridge_options(config, arm),
             prompt="p",
+            remaining_s=5.0,
         )
         output, usage = EVAL.live_transport(request, executor=executor, env=env, root=root)
         assert output == ""
-        assert usage.provenance == "unavailable"
+        assert len(usage) == 1 and usage[0].provenance == "unavailable"
+    assert observed_timeouts == [5.0, 5.0]
+    for command in observed_commands:
+        assert command[command.index("-m") + 1] == "m"
     legacy, adaptive = observed
     assert legacy["adaptiveRendering"] is False
     assert adaptive["adaptiveRendering"] is True
@@ -472,3 +487,263 @@ def test_load_tasks_reads_the_manifest(tmp_path: Path) -> None:
     tasks = EVAL.load_tasks(manifest)
     assert tasks[0].records[0].numbers[0][1] == EVAL.NumberToken("1e-400", "float")
     assert tasks[0].response_contract == EVAL.RESPONSE_CONTRACT
+
+
+# -- M25-M32 audit: resources, accounting preservation and correctness ------
+
+
+def _request(task: str = "t", trial: int = 0, arm: str = "legacy", **kw: Any) -> Any:
+    config = EVAL.EvalConfig(model="m", workspace=Path("/ws"), trials=1, seed=7)
+    return EVAL.ArmRequest(
+        task=EVAL.Task(task_id=task, prompt="p"),
+        trial=trial,
+        arm=arm,
+        order=0,
+        config=config,
+        options=EVAL.bridge_options(config, arm),
+        prompt="p",
+        **kw,
+    )
+
+
+def test_partial_usage_never_reports_full_tokens_per_accepted() -> None:
+    known = EVAL.UsageEvent(provider="p", request_id="r1", attempt_id="a", input_tokens=100)
+    missing = EVAL.UsageEvent(
+        provider="p", request_id="r2", attempt_id="a", provenance="unavailable"
+    )
+    summary = EVAL.summarize(
+        [
+            EVAL.Attempt("t", 0, "adaptive", 0, "", True, known),
+            EVAL.Attempt("t", 1, "adaptive", 1, "", True, missing),
+        ]
+    )
+    assert summary["accepted"] == 2
+    assert summary["total_tokens"] == 100  # known subtotal only
+    assert summary["full_total_tokens"] is None
+    assert summary["usage_coverage"] == 0.5
+    assert summary["tokens_per_accepted"] is None  # never 50
+
+
+def test_correctness_delta_survives_missing_cost() -> None:
+    known = EVAL.UsageEvent(provider="p", request_id="r1", attempt_id="a", input_tokens=100)
+    missing = EVAL.UsageEvent(
+        provider="p", request_id="r2", attempt_id="a", provenance="unavailable"
+    )
+    report = EVAL.paired_analysis(
+        [
+            EVAL.Attempt("t", 0, "legacy", 0, "", True, known),
+            EVAL.Attempt("t", 0, "adaptive", 1, "", False, missing),
+        ],
+        seed=1,
+    )
+    assert report["correctness_delta"] == -1
+    assert report["median_total_delta"] is None
+    assert report["pairs"] == 0
+
+
+def test_retries_are_not_overwritten_in_paired_analysis() -> None:
+    first = EVAL.UsageEvent(
+        provider="p", request_id="r", attempt_id="1", input_tokens=100, outcome="failure"
+    )
+    retry = EVAL.UsageEvent(provider="p", request_id="r", attempt_id="2", input_tokens=80)
+    legacy = EVAL.UsageEvent(provider="p", request_id="l", attempt_id="1", input_tokens=50)
+    report = EVAL.paired_analysis(
+        [
+            EVAL.Attempt("t", 0, "adaptive", 0, "", False, first),
+            EVAL.Attempt("t", 0, "adaptive", 1, "", True, retry),
+            EVAL.Attempt("t", 0, "legacy", 1, "", True, legacy),
+        ],
+        seed=1,
+    )
+    assert report["pairs"] == 1
+    assert report["median_total_delta"] == 130  # 100 + 80 - 50: both retries kept
+    assert report["correctness_delta"] == 0  # terminal adaptive outcome is success
+
+
+def test_model_resolution_rejects_missing_and_conflicting_models() -> None:
+    with pytest.raises(ValueError):
+        EVAL.resolve_model("", {})
+    with pytest.raises(ValueError):
+        EVAL.resolve_model("a", {"TERSE_EVAL_MODEL": "b"})
+    assert EVAL.resolve_model("a", {}) == "a"
+    assert EVAL.resolve_model("", {"TERSE_EVAL_MODEL": "b"}) == "b"
+    assert EVAL.resolve_model("a", {"TERSE_EVAL_MODEL": "a"}) == "a"
+
+
+def test_budget_refuses_before_dispatch_under_a_one_token_cap() -> None:
+    calls: list[Any] = []
+    ledger = EVAL.BudgetLedger(1)
+
+    def transport(request: Any) -> Any:
+        calls.append(request)
+        return "", EVAL.UsageEvent(provider="p", request_id="r", attempt_id="a", input_tokens=1)
+
+    with pytest.raises(EVAL.RunStopped):
+        EVAL.execute_pairs(
+            EVAL.EvalConfig(model="m", workspace=Path(".")),
+            [EVAL.Task(task_id="t", prompt="p")],
+            transport,
+            budget=ledger,
+            spend_bound=lambda request: 100,
+        )
+    assert calls == []
+
+
+def test_budget_admits_exactly_at_cap() -> None:
+    calls: list[Any] = []
+    ledger = EVAL.BudgetLedger(200)
+
+    def transport(request: Any) -> Any:
+        calls.append(request)
+        return "", EVAL.UsageEvent(provider="p", request_id="r", attempt_id="a", input_tokens=100)
+
+    EVAL.execute_pairs(
+        EVAL.EvalConfig(model="m", workspace=Path(".")),
+        [EVAL.Task(task_id="t", prompt="p")],
+        transport,
+        budget=ledger,
+        spend_bound=lambda request: 100,
+    )
+    assert len(calls) == 2  # both arms, each exactly at the remaining cap
+    assert ledger.spent == 200
+    assert ledger.remaining() == 0
+
+
+def test_deadline_expiry_stops_later_dispatch_even_after_success() -> None:
+    now = [0.0]
+    deadline = EVAL.Deadline(10.0, clock=lambda: now[0])
+    calls: list[Any] = []
+
+    def transport(request: Any) -> Any:
+        calls.append(request)
+        now[0] += 11.0  # the in-flight call overruns the run deadline
+        return "", EVAL.UsageEvent(provider="p", request_id="r", attempt_id="a", input_tokens=1)
+
+    config = EVAL.EvalConfig(model="m", workspace=Path("."), trials=2)
+    with pytest.raises(EVAL.RunStopped):
+        EVAL.execute_pairs(
+            config, [EVAL.Task(task_id="t", prompt="p")], transport, deadline=deadline
+        )
+    assert len(calls) == 1  # no later dispatch, even though the first result was correct
+
+
+def test_remaining_time_is_passed_to_every_request() -> None:
+    now = [0.0]
+    deadline = EVAL.Deadline(10.0, clock=lambda: now[0])
+    seen: list[float | None] = []
+
+    def transport(request: Any) -> Any:
+        seen.append(request.remaining_s)
+        now[0] += 2.0
+        return "", EVAL.UsageEvent(provider="p", request_id="r", attempt_id="a", input_tokens=1)
+
+    EVAL.execute_pairs(
+        EVAL.EvalConfig(model="m", workspace=Path("."), trials=2),
+        [EVAL.Task(task_id="t", prompt="p")],
+        transport,
+        deadline=deadline,
+    )
+    assert seen == [10.0, 8.0, 6.0, 4.0]
+
+
+def test_usage_from_stream_keeps_every_event_and_measured_total() -> None:
+    total_only = EVAL.UsageEvent(provider="p", request_id="r1", attempt_id="a", total_tokens=100)
+    disjoint = EVAL.UsageEvent(
+        provider="p",
+        request_id="r2",
+        attempt_id="a",
+        input_tokens=10,
+        output_tokens=5,
+        cached_input_tokens=7,
+        cached_subset_of_input=False,
+    )
+    events = EVAL._usage_from_stream([total_only, disjoint], "run", complete=True)
+    assert len(events) == 2
+    assert events[0].total_tokens == 100
+    assert events[1].cached_subset_of_input is False
+    summary = EVAL.summarize([EVAL.Attempt("t", 0, "adaptive", 0, "", True, events)])
+    assert summary["total_tokens"] == 122
+    assert summary["usage_coverage"] == 1.0
+
+
+def test_strict_live_spend_is_refused_when_the_agent_cannot_enforce_a_bound() -> None:
+    supported, reason = EVAL.strict_spend_supported(EVAL.opencode_command("m", "p"))
+    assert supported is False
+    assert "hard" in reason and "soft" in reason
+
+
+def test_invalid_limits_are_refused() -> None:
+    for values in (
+        {"TERSE_EVAL_MAX_TOKENS": "0", "TERSE_EVAL_MAX_WALL_SECONDS": "5"},
+        {"TERSE_EVAL_MAX_TOKENS": "10", "TERSE_EVAL_MAX_WALL_SECONDS": "-1"},
+        {"TERSE_EVAL_MAX_TOKENS": "x", "TERSE_EVAL_MAX_WALL_SECONDS": "5"},
+        {"TERSE_EVAL_MAX_TOKENS": "10"},
+    ):
+        assert EVAL.live_limits(values) is None
+
+
+def test_timeout_mid_call_stops_the_run() -> None:
+    calls: list[Any] = []
+
+    def transport(request: Any) -> Any:
+        calls.append(request)
+        raise subprocess.TimeoutExpired(cmd="opencode", timeout=1)
+
+    with pytest.raises(EVAL.RunStopped, match="timed out"):
+        EVAL.execute_pairs(
+            EVAL.EvalConfig(model="m", workspace=Path("."), trials=1),
+            [EVAL.Task(task_id="t", prompt="p")],
+            transport,
+        )
+    assert len(calls) == 1
+
+
+def test_ledger_retry_and_unknown_reconciliation() -> None:
+    ledger = EVAL.BudgetLedger(100)
+    first = ledger.reserve(100)
+    ledger.reconcile(first, 80)  # observed usage: 80 spent, 20 back
+    assert ledger.spent == 80 and ledger.remaining() == 20
+    second = ledger.reserve(20)  # a retry fits exactly in what is left
+    ledger.reconcile(second, None)  # missing final usage stays unresolved
+    assert ledger.unresolved == 20
+    assert ledger.remaining() == 0
+    with pytest.raises(EVAL.BudgetExceeded):
+        ledger.reserve(1)
+
+
+def test_duplicate_success_records_count_one_logical_success() -> None:
+    event = EVAL.UsageEvent(provider="p", request_id="r", attempt_id="a", input_tokens=100)
+    summary = EVAL.summarize(
+        [
+            EVAL.Attempt("t", 0, "adaptive", 0, "", True, event),
+            EVAL.Attempt("t", 0, "adaptive", 1, "", True, event),
+        ]
+    )
+    assert summary["attempts"] == 2
+    assert summary["logical_tasks"] == 1
+    assert summary["accepted"] == 1
+    assert summary["total_tokens"] == 100  # billed once
+
+
+def test_main_refuses_strict_live_when_unbounded(
+    monkeypatch: Any, capsys: Any, tmp_path: Path
+) -> None:
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text("[]")
+    monkeypatch.setenv("TERSE_LIVE_EVAL", "1")
+    monkeypatch.setenv("TERSE_EVAL_MODEL", "m")
+    monkeypatch.setenv("TERSE_EVAL_MAX_TOKENS", "10")
+    monkeypatch.setenv("TERSE_EVAL_MAX_WALL_SECONDS", "5")
+    assert EVAL.main(["--tasks", str(tasks)]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["live"] is False
+    assert "soft threshold" in payload["refused"]
+
+
+def test_main_rejects_cli_and_environment_model_conflict(monkeypatch: Any, capsys: Any) -> None:
+    monkeypatch.setenv("TERSE_LIVE_EVAL", "1")
+    monkeypatch.setenv("TERSE_EVAL_MODEL", "env-model")
+    monkeypatch.setenv("TERSE_EVAL_MAX_TOKENS", "10")
+    monkeypatch.setenv("TERSE_EVAL_MAX_WALL_SECONDS", "5")
+    assert EVAL.main(["--model", "cli-model", "--tasks", "unused.json"]) == 2
+    assert "conflicting models" in capsys.readouterr().err

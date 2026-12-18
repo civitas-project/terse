@@ -28,13 +28,65 @@ class UsageEvent:
     outcome: str = "success"  # success | failure | cancelled ...
 
 
+class InvalidUsage(ValueError):
+    """A usage event whose counters are impossible or mutually contradictory."""
+
+
+def usage_problems(event: UsageEvent) -> tuple[str, ...]:
+    """Reasons one event's counters are impossible; empty when consistent.
+
+    A provider total may include categories it did not break out (so a larger
+    total is not a conflict), but it can never be smaller than the components
+    it summarises. Subset categories can never exceed their superset.
+    """
+    problems: list[str] = []
+    counters = {
+        "input_tokens": event.input_tokens,
+        "output_tokens": event.output_tokens,
+        "cached_input_tokens": event.cached_input_tokens,
+        "reasoning_tokens": event.reasoning_tokens,
+        "other_tokens": event.other_tokens,
+    }
+    for name, value in counters.items():
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            problems.append(f"{name} must be a non-negative integer, got {value!r}")
+    total = event.total_tokens
+    if total is not None and (not isinstance(total, int) or isinstance(total, bool) or total < 0):
+        problems.append(f"total_tokens must be a non-negative integer, got {total!r}")
+    if problems:
+        return tuple(problems)
+    if event.cached_subset_of_input and event.cached_input_tokens > event.input_tokens:
+        problems.append("cached_input_tokens exceeds input_tokens while declared a subset")
+    if event.reasoning_subset_of_output and event.reasoning_tokens > event.output_tokens:
+        problems.append("reasoning_tokens exceeds output_tokens while declared a subset")
+    if total is not None:
+        lower = event.input_tokens + event.output_tokens + event.other_tokens
+        if not event.cached_subset_of_input:
+            lower += event.cached_input_tokens
+        if not event.reasoning_subset_of_output:
+            lower += event.reasoning_tokens
+        if total < lower:
+            problems.append(f"total_tokens {total} is below the component sum {lower}")
+    return tuple(problems)
+
+
+def validate_usage(event: UsageEvent) -> UsageEvent:
+    """Return the event, or raise InvalidUsage naming every inconsistency."""
+    problems = usage_problems(event)
+    if problems:
+        raise InvalidUsage("; ".join(problems))
+    return event
+
+
 def normalize_event_total(event: UsageEvent) -> int | None:
     """Single-count total for one provider-reported event.
 
     Subset semantics: cached/reasoning are breakdowns of input/output and are
     not added again. Disjoint semantics: only the non-overlapping categories
-    are added. Unavailable usage is missing (None), never zero.
+    are added. Unavailable usage is missing (None), never zero. Impossible or
+    conflicting counters raise InvalidUsage instead of being silently summed.
     """
+    validate_usage(event)
     if event.provenance == "unavailable":
         return None
     if (
@@ -65,6 +117,11 @@ class Aggregation:
     def coverage(self) -> float:
         denom = self.counted + self.missing
         return self.counted / denom if denom else 0.0
+
+    @property
+    def full_total(self) -> int | None:
+        """The complete cost, only when no attempt's usage is missing."""
+        return self.total_tokens if self.missing == 0 else None
 
 
 def aggregate_attempts(events: list[UsageEvent] | tuple[UsageEvent, ...]) -> Aggregation:

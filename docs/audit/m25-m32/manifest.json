@@ -1,0 +1,98 @@
+{
+  "kind": "terse-audit-package",
+  "audit_id": "TERSE-M25-M32",
+  "standard": {
+    "name": "SES Audit Standard",
+    "version": "0.1.0",
+    "pinned_revision": "de4bcf4d6df45623409b73aeb17b6d5a9a0a0127",
+    "read_locally": false,
+    "disclosure": "rules.yaml, specification/AUD.md and evidence/REPORT-TEMPLATE.md could not be fetched at the pinned revision (no network access in this environment); the operational rules reproduced in the assignment brief were applied instead."
+  },
+  "baseline": {
+    "repository": "terse",
+    "revision": "a678c02ffe135444a964a43bdba95ab93ed3d39e",
+    "short": "a678c02",
+    "tree": "27358a1c99b70df8c342d3355e8c11ed2960da74",
+    "branch": "m25-m32-audit",
+    "comparison": "HEAD compared with a678c02 at audit start; equal at M25",
+    "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "worktree_digest_sha256": "0d11d16bd175e1f95f7b61aeeecf64a10f31c03d290340933835aa0dc6f54eef",
+    "worktree_digest_method": "sha256(git diff HEAD + git status --porcelain) at audit start; includes untracked audit sources",
+    "untracked_at_start": [
+      {"path": "TERSE_M25-M32_Audit_SubQ_Savant_1.4.md", "bytes": 18240, "sha256": "c6db1fc15fb834951fa4d09c4746d47c888c2387871f77651024eb5fb6491ca0"},
+      {"path": "AUDIT_BUGS_OPTIMIZATIONS.md", "bytes": 43645, "sha256": "1f53b8cf493c8599fdc0eca984deb8a75a5b9a51b90d34d0cefcbc3ff7d88c5b"},
+      {"path": "TERSE_M17-M24_SubQ_Savant_1.4.md", "bytes": 17227, "sha256": "47bd5aeb1a86ccb0ff49ab2196c8a10a5add61f0b6a0235a216ce81ed76db903"},
+      {"path": "--repo", "bytes": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+    ]
+  },
+  "environment": {
+    "os": "Linux x86_64",
+    "kernel": "6.18.68_1",
+    "cpu_threads": 4,
+    "memory_gib": 11,
+    "python": "3.12.16 (uv-managed)",
+    "uv": "0.13.9",
+    "bun": "1.4.5",
+    "node": "v26.13.1",
+    "pytest": "9.2.0",
+    "ruff": "0.17.6",
+    "mypy": "2.4.1",
+    "seed": 1234
+  },
+  "oracles": {
+    "adaptive_evaluator": {"version": "2", "response_contract": "rows-v1"},
+    "qualification_schema": {"version": 2},
+    "independent": "private JSON decoder with typed number tokens; expected rows declared per task; never the production reducer or aggregate"
+  },
+  "trusted_inputs": [
+    "tracked repository sources at a678c02",
+    "the assignment brief TERSE_M25-M32_Audit_SubQ_Savant_1.4.md",
+    "pinned tool versions from uv.lock",
+    "synthetic fixtures generated deterministically with seed 1234",
+    "AUDIT_BUGS_OPTIMIZATIONS.md as starting controls (previously reported, not trusted as current truth)"
+  ],
+  "untrusted_inputs": [
+    "tool outputs and model-visible text",
+    "provider usage events and stream snapshots",
+    "stored blobs and recovery references",
+    "benchmark reports (including this audit's own earlier reports)",
+    "installed harness configuration outside the repository"
+  ],
+  "configurations": [
+    "worker_legacy: transport=worker, adaptiveRendering=false",
+    "adaptive_oneshot: transport=oneshot, adaptiveRendering=true",
+    "adaptive_worker: transport=worker, adaptiveRendering=true",
+    "combined: both opt-ins enabled",
+    "live_evaluation_readiness: guarded live route, no paid call"
+  ],
+  "acceptance_limits": {
+    "pairs": 30,
+    "worker_p95_vs_oneshot_max": 1.25,
+    "fallback_rate_increase_max": 0.05,
+    "sustained_worker_process_starts_max": 2,
+    "sustained_rss_growth_kib_max": 30000,
+    "sustained_requests_min": 200,
+    "no_tolerance_overrides": ["integrity failure", "lost eligible result", "recovery mismatch", "visible meaning change"],
+    "defaults": "one-shot transport and legacy rendering stay default; no default changes in this audit"
+  },
+  "risk": {
+    "level": "high",
+    "why": "evidence, accounting and qualification logic decide whether defaults may ever change; false passes would promote unverified behavior",
+    "mitigations": "independent oracles, mutation tests of the gate, per-request identity, exact recovery, synthetic-only fixtures, no live calls"
+  },
+  "assumptions": [
+    "the brief is the binding spec because the SES standard files were unreadable",
+    "Bun 1.4.5 is available for the real bridge",
+    "no provider call is made or needed anywhere in this audit",
+    "the host is a single 4-thread machine, so latency numbers are host-specific"
+  ],
+  "package": {
+    "root": "docs/audit/m25-m32",
+    "manifest": "manifest.json",
+    "plan": "PLAN.md",
+    "obligations": "obligations.jsonl",
+    "report": "REPORT.md",
+    "replay": "replay.sh",
+    "results": "results/"
+  }
+}

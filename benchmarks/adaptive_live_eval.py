@@ -34,9 +34,10 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -137,9 +138,11 @@ class ArmRequest:
     config: EvalConfig
     options: dict[str, Any]
     prompt: str
+    remaining_s: float | None = None
+    token_upper_bound: int | None = None
 
 
-Transport = Callable[[ArmRequest], tuple[str, UsageEvent]]
+Transport = Callable[[ArmRequest], tuple[str, Any]]
 
 
 EVALUATOR_VERSION = "2"
@@ -186,7 +189,96 @@ class Attempt:
     order: int
     output: str
     correct: bool
-    usage: UsageEvent
+    usage: tuple[UsageEvent, ...]
+
+    def __post_init__(self) -> None:
+        # A single event is the one-element case, never a silently merged one.
+        if isinstance(self.usage, UsageEvent):
+            object.__setattr__(self, "usage", (self.usage,))
+
+
+class RunStopped(RuntimeError):
+    """The run stopped early; the completed attempts are kept as evidence."""
+
+    def __init__(self, reason: str, attempts: list[Attempt]) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.attempts = list(attempts)
+
+
+class BudgetExceeded(RuntimeError):
+    """A reservation would over-commit the shared spend budget."""
+
+
+class Deadline:
+    """One monotonic deadline for the whole run, injectable for tests."""
+
+    def __init__(self, seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
+        if seconds <= 0:
+            raise ValueError("deadline must be positive")
+        self._clock = clock
+        self._expires_at = clock() + seconds
+
+    def remaining(self) -> float:
+        return max(0.0, self._expires_at - self._clock())
+
+    def expired(self) -> bool:
+        return self._clock() >= self._expires_at
+
+
+class BudgetLedger:
+    """Shared spend ledger: reserve an upper bound before admitting work.
+
+    Reservations are released on reconciliation. Observed usage is recorded as
+    spent; a reservation without usable usage stays *unresolved* and keeps
+    counting against the budget without being reported as measured spend.
+    """
+
+    def __init__(self, max_total_tokens: int) -> None:
+        if max_total_tokens <= 0:
+            raise ValueError("max_total_tokens must be positive")
+        self.max_total_tokens = max_total_tokens
+        self.reserved = 0
+        self.unresolved = 0
+        self.spent = 0
+
+    def remaining(self) -> int:
+        return max(0, self.max_total_tokens - self.spent - self.reserved - self.unresolved)
+
+    def reserve(self, upper_bound: int) -> int:
+        if upper_bound <= 0:
+            raise ValueError("a reservation must be positive")
+        if upper_bound > self.remaining():
+            raise BudgetExceeded(
+                f"request needs up to {upper_bound} tokens but only "
+                f"{self.remaining()} remain in the shared budget"
+            )
+        self.reserved += upper_bound
+        return upper_bound
+
+    def reconcile(self, reservation: int, observed: int | None) -> None:
+        if reservation < 0 or reservation > self.reserved:
+            raise ValueError("reconciling a reservation that is not outstanding")
+        self.reserved -= reservation
+        if observed is None:
+            self.unresolved += reservation
+        else:
+            self.spent += observed
+
+
+def _attempt_events(usage: UsageEvent | tuple[UsageEvent, ...]) -> tuple[UsageEvent, ...]:
+    return usage if isinstance(usage, tuple) else (usage,)
+
+
+def _attempt_completed(events: tuple[UsageEvent, ...]) -> bool:
+    return any(event.outcome == "success" for event in events)
+
+
+def _arm_total(attempts: list[Attempt]) -> int | None:
+    totals = [normalize_event_total(event) for a in attempts for event in a.usage]
+    if not totals or any(total is None for total in totals):
+        return None
+    return sum(total for total in totals if total is not None)
 
 
 def arm_order(seed: int, task_id: str, trial: int) -> tuple[str, str]:
@@ -395,14 +487,20 @@ def _dedupe_usage(events: list[UsageEvent]) -> tuple[list[UsageEvent], int]:
 
 def summarize(attempts: list[Attempt]) -> dict[str, Any]:
     """Per-arm accounting. Failures stay in the token total and denominator."""
-    completed = [a for a in attempts if a.usage.outcome == "success"]
-    accepted = [a for a in completed if a.correct]
-    deduped, duplicates = _dedupe_usage([a.usage for a in attempts])
+    completed = [a for a in attempts if _attempt_completed(a.usage)]
+    logical: dict[tuple[str, int, str], Attempt] = {}
+    for attempt in attempts:
+        logical[(attempt.task_id, attempt.trial, attempt.arm)] = attempt  # terminal wins
+    accepted = [a for a in logical.values() if _attempt_completed(a.usage) and a.correct]
+    events = [event for a in attempts for event in a.usage]
+    deduped, duplicates = _dedupe_usage(events)
     totals = [normalize_event_total(event) for event in deduped]
     known = [total for total in totals if total is not None]
-    aggregation = aggregate_attempts([a.usage for a in attempts])
+    aggregation = aggregate_attempts(events)
+    complete = aggregation.missing == 0 and bool(deduped)
     return {
         "attempts": len(attempts),
+        "logical_tasks": len(logical),
         "completed": len(completed),
         "failed": len(attempts) - len(completed),
         "accepted": len(accepted),
@@ -416,11 +514,15 @@ def summarize(attempts: list[Attempt]) -> dict[str, Any]:
         "cached_input_tokens": sum(event.cached_input_tokens for event in deduped),
         "output_tokens": sum(event.output_tokens for event in deduped),
         "reasoning_tokens": sum(event.reasoning_tokens for event in deduped),
-        # Missing usage is None, never zero.
+        # Missing usage is None, never zero. This is the known subtotal only.
         "total_tokens": sum(known) if known else None,
+        # Complete cost, only when every event is accounted for.
+        "full_total_tokens": aggregation.full_total,
         "missing_usage": len(totals) - len(known),
-        # Undefined, never zero, when no task was accepted.
-        "tokens_per_accepted": tokens_per_accepted(sum(known), len(accepted)) if known else None,
+        # Undefined unless the whole cost is known and a task was accepted.
+        "tokens_per_accepted": (
+            tokens_per_accepted(sum(known), len(accepted)) if complete else None
+        ),
     }
 
 
@@ -433,10 +535,16 @@ def _bootstrap_ci(deltas: list[float], *, seed: int, rounds: int = 2000) -> list
 
 
 def paired_analysis(attempts: list[Attempt], *, seed: int) -> dict[str, Any]:
-    """Paired deltas only for pairs where both arms report a usable total."""
-    by_pair: dict[tuple[str, int], dict[str, Attempt]] = defaultdict(dict)
+    """Paired deltas; correctness is graded even when a cost is missing.
+
+    Every attempt is kept: retries are never overwritten. The terminal attempt
+    per arm decides correctness, and all attempts' usage contributes to cost.
+    """
+    by_pair: dict[tuple[str, int], dict[str, list[Attempt]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     for attempt in attempts:
-        by_pair[(attempt.task_id, attempt.trial)][attempt.arm] = attempt
+        by_pair[(attempt.task_id, attempt.trial)][attempt.arm].append(attempt)
     deltas: list[float] = []
     correctness: list[int] = []
     unmatched: list[str] = []
@@ -444,15 +552,18 @@ def paired_analysis(attempts: list[Attempt], *, seed: int) -> dict[str, Any]:
         if set(arms) != set(ARMS):
             unmatched.append(f"{task_id}:{trial}")
             continue
-        legacy_total = _event_total(arms["legacy"].usage)
-        adaptive_total = _event_total(arms["adaptive"].usage)
+        legacy_terminal = arms["legacy"][-1]
+        adaptive_terminal = arms["adaptive"][-1]
+        correctness.append(int(adaptive_terminal.correct) - int(legacy_terminal.correct))
+        legacy_total = _arm_total(arms["legacy"])
+        adaptive_total = _arm_total(arms["adaptive"])
         if legacy_total is None or adaptive_total is None:
             unmatched.append(f"{task_id}:{trial}")
             continue
         deltas.append(adaptive_total - legacy_total)
-        correctness.append(int(arms["adaptive"].correct) - int(arms["legacy"].correct))
     return {
         "pairs": len(deltas),
+        "correctness_pairs": len(correctness),
         "unmatched_or_missing": unmatched,
         "median_total_delta": round(statistics.median(deltas), 3) if deltas else None,
         "median_total_delta_ci95": _bootstrap_ci(deltas, seed=seed),
@@ -510,6 +621,18 @@ def live_authorized(env: dict[str, str]) -> bool:
     return env.get("TERSE_LIVE_EVAL") == "1" and bool(env.get("TERSE_EVAL_MODEL"))
 
 
+def resolve_model(cli_model: str, env: dict[str, str]) -> str:
+    """Exactly one nonempty authorised model; CLI and environment cannot conflict."""
+    cli = (cli_model or "").strip()
+    from_env = (env.get("TERSE_EVAL_MODEL") or "").strip()
+    if cli and from_env and cli != from_env:
+        raise ValueError(f"conflicting models: --model {cli!r} vs TERSE_EVAL_MODEL {from_env!r}")
+    model = cli or from_env
+    if not model:
+        raise ValueError("no model: pass --model or set TERSE_EVAL_MODEL")
+    return model
+
+
 def live_limits(env: dict[str, str]) -> dict[str, int] | None:
     """Configured spend limits; absent or non-positive values refuse live mode."""
     try:
@@ -520,6 +643,23 @@ def live_limits(env: dict[str, str]) -> dict[str, int] | None:
     if tokens <= 0 or wall <= 0:
         return None
     return {"max_total_tokens": tokens, "max_wall_seconds": wall}
+
+
+# Flags that make an agent command enforce a hard per-call token cap. The
+# OpenCode standalone contract has none, so its configured maximum is a soft
+# threshold: the evaluator can stop queuing work but cannot stop an in-flight
+# provider call from consuming more than its reservation.
+HARD_CAP_FLAGS = ("--max-tokens",)
+
+
+def strict_spend_supported(command: list[str]) -> tuple[bool, str]:
+    """Whether strict live mode can enforce a hard bound for this command."""
+    if any(flag in command for flag in HARD_CAP_FLAGS):
+        return True, ""
+    return False, (
+        "cannot enforce a hard token bound for the opaque agent command: "
+        "the configured maximum is a soft threshold, not a spending guarantee"
+    )
 
 
 def live_ready(env: dict[str, str]) -> tuple[bool, str]:
@@ -563,9 +703,14 @@ def _sandbox_executor(
     workspace: Path,
     home: Path,
     env_extra: dict[str, str] | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return _eval_paired_module()._run_in_sandbox(
-        command, workspace=workspace, home=home, env_extra=env_extra
+        command,
+        workspace=workspace,
+        home=home,
+        env_extra=env_extra,
+        timeout=timeout,
     )
 
 
@@ -591,30 +736,33 @@ def _prepare_live_workspace(root: Path, request: ArmRequest) -> Path:
     return work
 
 
-def _usage_from_stream(events: list[UsageEvent], run_id: str, *, complete: bool) -> UsageEvent:
+def _usage_from_stream(
+    events: list[UsageEvent], run_id: str, *, complete: bool
+) -> tuple[UsageEvent, ...]:
+    """One event per billed attempt, preserving every field the provider sent.
+
+    Snapshots of the same attempt collapse to the largest; nothing is merged
+    into an invented aggregate. A missing stream is unavailable, never zero.
+    """
     deduped, _duplicates = _dedupe_usage(events)
     outcome = "success" if complete else "failure"
     if not deduped:
-        return UsageEvent(
-            provider="opencode",
-            request_id=run_id,
-            attempt_id="1",
-            provenance="unavailable",
-            outcome=outcome,
+        return (
+            UsageEvent(
+                provider="opencode",
+                request_id=run_id,
+                attempt_id="1",
+                provenance="unavailable",
+                outcome=outcome,
+            ),
         )
-    missing = any(normalize_event_total(event) is None for event in deduped)
-    return UsageEvent(
-        provider="opencode",
-        request_id=run_id,
-        attempt_id="1",
-        input_tokens=sum(event.input_tokens for event in deduped),
-        output_tokens=sum(event.output_tokens for event in deduped),
-        cached_input_tokens=sum(event.cached_input_tokens for event in deduped),
-        reasoning_tokens=sum(event.reasoning_tokens for event in deduped),
-        other_tokens=sum(event.other_tokens for event in deduped),
-        provenance="unavailable" if missing else "measured",
-        outcome=outcome,
-    )
+    kept = [
+        replace(event, outcome=outcome) if event.outcome in ("", "unknown") else event
+        for event in deduped
+    ]
+    if not complete:
+        kept[-1] = replace(kept[-1], outcome="failure")
+    return tuple(kept)
 
 
 def live_transport(
@@ -623,12 +771,13 @@ def live_transport(
     executor: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     env: dict[str, str] | None = None,
     root: Path | None = None,
-) -> tuple[str, UsageEvent]:
+) -> tuple[str, tuple[UsageEvent, ...]]:
     """One real arm run through the existing guarded evaluator machinery.
 
     Refuses before any subprocess or network activity unless the run is
     explicitly authorized and bounded. The executor is injectable so the
-    offline test suite can prove the effective per-arm configuration.
+    offline test suite can prove the effective per-arm configuration and that
+    the run's remaining time reaches the blocking layer.
     """
     environment = dict(os.environ) if env is None else env
     ready, reason = live_ready(environment)
@@ -645,6 +794,7 @@ def live_transport(
             workspace=workspace,
             home=home,
             env_extra={"TERSE_EVAL_RUN_ID": run_id},
+            timeout=request.remaining_s,
         )
         parsed = _eval_paired_module().parse_opencode_stream(proc.stdout or "", run_id)
     finally:
@@ -682,17 +832,30 @@ def load_tasks(path: Path) -> list[Task]:
     return tasks
 
 
-def execute_pairs(config: EvalConfig, tasks: list[Task], transport: Transport) -> list[Attempt]:
+def execute_pairs(
+    config: EvalConfig,
+    tasks: list[Task],
+    transport: Transport,
+    *,
+    deadline: Deadline | None = None,
+    budget: BudgetLedger | None = None,
+    spend_bound: Callable[[ArmRequest], int | None] | None = None,
+) -> list[Attempt]:
     """Run every task/trial in alternating arm order through one transport.
 
     Each request is fully described before dispatch (fixed prompt, model,
     workspace, seed, cache policy and transport; only the renderer option
-    differs), so a spy can prove what each arm actually used.
+    differs), so a spy can prove what each arm actually used. With a deadline
+    or budget, dispatch is admitted only while both allow it: a reservation is
+    taken before the call and reconciled afterwards, and expiry raises
+    RunStopped with the completed evidence instead of starting more work.
     """
     attempts: list[Attempt] = []
     for task in tasks:
         for trial in range(config.trials):
             for order, arm in enumerate(arm_order(config.seed, task.task_id, trial)):
+                if deadline is not None and deadline.expired():
+                    raise RunStopped("run deadline expired", attempts)
                 request = ArmRequest(
                     task=task,
                     trial=trial,
@@ -701,8 +864,40 @@ def execute_pairs(config: EvalConfig, tasks: list[Task], transport: Transport) -
                     config=config,
                     options=bridge_options(config, arm),
                     prompt=task.prompt,
+                    remaining_s=deadline.remaining() if deadline is not None else None,
                 )
-                output, usage = transport(request)
+                reservation = None
+                if budget is not None:
+                    bound = spend_bound(request) if spend_bound is not None else None
+                    if bound is None:
+                        raise RunStopped(
+                            "no defensible token upper bound for this request; "
+                            "refusing strict live mode",
+                            attempts,
+                        )
+                    try:
+                        reservation = budget.reserve(bound)
+                    except BudgetExceeded as exc:
+                        raise RunStopped(str(exc), attempts) from exc
+                try:
+                    output, usage = transport(request)
+                except subprocess.TimeoutExpired as exc:
+                    if budget is not None and reservation is not None:
+                        budget.reconcile(reservation, None)
+                    raise RunStopped("request timed out mid-call", attempts) from exc
+                except Exception:
+                    if budget is not None and reservation is not None:
+                        budget.reconcile(reservation, None)
+                    raise
+                events = _attempt_events(usage)
+                if budget is not None and reservation is not None:
+                    totals = [normalize_event_total(event) for event in events]
+                    observed = (
+                        sum(total for total in totals if total is not None)
+                        if totals and all(total is not None for total in totals)
+                        else None
+                    )
+                    budget.reconcile(reservation, observed)
                 correct, _checks = check_task(task, output)
                 attempts.append(
                     Attempt(
@@ -711,10 +906,12 @@ def execute_pairs(config: EvalConfig, tasks: list[Task], transport: Transport) -
                         arm=arm,
                         order=order,
                         output=output,
-                        correct=correct and usage.outcome == "success",
-                        usage=usage,
+                        correct=correct and _attempt_completed(events),
+                        usage=events,
                     )
                 )
+                if deadline is not None and deadline.expired():
+                    raise RunStopped("run deadline expired", attempts)
     return attempts
 
 
@@ -830,16 +1027,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trials", type=int, default=2)
     parser.add_argument("--seed", type=int, default=7)
     args = parser.parse_args(argv)
-    config = EvalConfig(
-        model=args.model,
-        workspace=Path(args.workspace),
-        trials=args.trials,
-        seed=args.seed,
-    )
+    env = dict(os.environ)
     if args.dry_run:
+        config = EvalConfig(
+            model=args.model or env.get("TERSE_EVAL_MODEL", ""),
+            workspace=Path(args.workspace),
+            trials=args.trials,
+            seed=args.seed,
+        )
         report = dry_run(config)
     else:
-        env = dict(os.environ)
         ready, reason = live_ready(env)
         if not ready:
             print(
@@ -847,14 +1044,62 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        try:
+            model = resolve_model(args.model, env)
+        except ValueError as exc:
+            print(f"refusing live evaluation: {exc} (no model call was made)", file=sys.stderr)
+            return 2
         if not args.tasks:
             print("refusing live evaluation: --tasks manifest required", file=sys.stderr)
             return 2
+        supported, why = strict_spend_supported(opencode_command(model, ""))
+        if not supported:
+            print(
+                json.dumps(
+                    {
+                        "kind": "adaptive-live-eval",
+                        "live": False,
+                        "readiness": "UNPROVEN",
+                        "refused": why,
+                        "model": model,
+                        "note": "no model call was made",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 2
+        limits = live_limits(env)
+        assert limits is not None  # live_ready already checked
+        config = EvalConfig(
+            model=model,
+            workspace=Path(args.workspace),
+            trials=args.trials,
+            seed=args.seed,
+        )
         tasks = load_tasks(Path(args.tasks))
-        attempts = execute_pairs(config, tasks, live_transport)
+        deadline = Deadline(float(limits["max_wall_seconds"]))
+        budget = BudgetLedger(limits["max_total_tokens"])
+        try:
+            attempts = execute_pairs(
+                config,
+                tasks,
+                live_transport,
+                deadline=deadline,
+                budget=budget,
+                spend_bound=lambda request: None,
+            )
+        except RunStopped as exc:
+            report = build_report(config, tasks, exc.attempts)
+            report["live"] = False
+            report["stopped"] = exc.reason
+            report["limits"] = limits
+            report["note"] = "incomplete evidence: the run stopped before its scope was covered"
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 2
         report = build_report(config, tasks, attempts)
         report["live"] = True
-        report["limits"] = live_limits(env)
+        report["limits"] = limits
         report["note"] = (
             "live paired run through the guarded evaluator; provider usage and task "
             "quality are only as credible as the recorded usage coverage"

@@ -39,7 +39,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from decimal import Decimal
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +49,8 @@ SEED = 1234
 HARNESS = r"""
 const fs = await import("node:fs");
 const crypto = await import("node:crypto");
-const bridge = (await import("./bridge/index.ts")).default;
+const bridgeModule = await import("./bridge/index.ts");
+const bridge = bridgeModule.default;
 const ws = process.argv[2];
 const python = process.argv[3];
 const transport = process.env.TERSE_BENCH_TRANSPORT;
@@ -57,23 +58,25 @@ const concurrency = Number(process.env.TERSE_BENCH_CONCURRENCY ?? "1");
 const warmup = Number(process.env.TERSE_BENCH_WARMUP ?? "0");
 const adaptive = process.env.TERSE_BENCH_ADAPTIVE === "1";
 const probe = process.env.TERSE_BENCH_PROBE === "1";
+const hookName = process.env.TERSE_BENCH_HOOK ?? "execute.after";
 const inputs = JSON.parse(fs.readFileSync(process.env.TERSE_BENCH_INPUT, "utf-8"));
 const meta = {
   run: process.env.TERSE_BENCH_RUN,
   phase: process.env.TERSE_BENCH_PHASE,
   workload: process.env.TERSE_BENCH_WORKLOAD,
   trial: Number(process.env.TERSE_BENCH_TRIAL ?? "-1"),
-  hook: "execute.after",
+  hook: hookName,
   transport,
   renderer: adaptive ? "adaptive" : "legacy",
 };
 const digest = (text) => crypto.createHash("sha256").update(text, "utf-8").digest("hex");
+const options = {
+  enabled: true, pythonCommand: python, snapshotOriginal: true,
+  timeoutMs: 15000, transport, adaptiveRendering: adaptive,
+};
 const registered = [];
 const ctx = {
-  options: {
-    enabled: true, pythonCommand: python, snapshotOriginal: true,
-    timeoutMs: 15000, transport, adaptiveRendering: adaptive,
-  },
+  options,
   location: { directory: ws },
   tool: { hook: async (name, fn) => {
     registered.push({ name, fn });
@@ -81,8 +84,26 @@ const ctx = {
   } },
   session: { hook: async () => ({ dispose: async () => {} }) },
 };
-const teardown = await bridge.setup(ctx);
-const hook = registered.find((r) => r.name === "execute.after");
+let dispatch;
+let teardown;
+if (hookName === "tool.execute.after") {
+  // V1: the named plugin function returns the hook map; the hook receives
+  // (input, output) and replaces output.output.
+  const v1 = await bridgeModule.TerseOpenCodePlugin({ directory: ws }, options);
+  dispatch = async (event) => {
+    const output = {
+      output: event.result,
+      metadata: { exitCode: event.status === "error" ? 1 : 0 },
+    };
+    await v1["tool.execute.after"]({ tool: "bash", args: { command: "bench" } }, output);
+    event.result = output.output;
+  };
+} else {
+  teardown = await bridge.setup(ctx);
+  const hook = registered.find((r) => r.name === hookName);
+  if (!hook) throw new Error("bridge did not register " + hookName);
+  dispatch = (event) => hook.fn(event);
+}
 const records = [];
 let ordinal = 0;
 async function one(text, warmupFlag, probeFlag) {
@@ -96,7 +117,7 @@ async function one(text, warmupFlag, probeFlag) {
   records.push(record);
   const event = { status: "completed", tool: "bash", result: text };
   try {
-    await hook.fn(event);
+    await dispatch(event);
     record.outcome = "success";
   } catch (error) {
     record.outcome = "error";
@@ -107,7 +128,13 @@ async function one(text, warmupFlag, probeFlag) {
   record.outputSha256 = digest(output);
   record.outputBytes = Buffer.byteLength(output, "utf-8");
   record.changed = output !== text;
-  record.blobCandidates = [...new Set(output.match(/blob:[0-9a-f]{64}/g) || [])];
+  const inputRefs = new Set(text.match(/blob:[0-9a-f]{64}/g) || []);
+  const outputRefs = [...new Set(output.match(/blob:[0-9a-f]{64}/g) || [])];
+  record.preexistingBlobCandidates = [...inputRefs];
+  record.blobCandidates = outputRefs.filter((ref) => !inputRefs.has(ref));
+  // The actual model-visible text travels transiently so the verifier can
+  // judge meaning; the Python side pops it before any report is written.
+  if (record.changed) record.visibleText = output;
 }
 const body = probe ? inputs.slice(0, -1) : inputs;
 for (const text of body.slice(0, warmup)) await one(text, true, false);
@@ -324,6 +351,7 @@ def _run_bridge(
     workload: str = "",
     trial: int = 0,
     probe: bool = False,
+    hook: str = "execute.after",
 ) -> dict[str, Any]:
     input_file = work / "inputs.json"
     input_file.write_text(json.dumps(inputs))
@@ -344,6 +372,7 @@ def _run_bridge(
         "TERSE_BENCH_PHASE": phase,
         "TERSE_BENCH_WORKLOAD": workload,
         "TERSE_BENCH_TRIAL": str(trial),
+        "TERSE_BENCH_HOOK": hook,
     }
     bun = shutil.which("bun")
     proc = subprocess.Popen(
@@ -397,41 +426,164 @@ def _merge(runs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 _MARKER_LINE = re.compile(
-    r"^(terse-filtered|pytest):"
+    r"^terse-filtered:"
+    r"|^\[terse-"
     r"|Original authorized output:"
     r"|retained version="
     r"|exact original retained"
 )
 _TOKEN = re.compile(r"[A-Za-z0-9_./:=+<>-]+")
-_JSON_WORKLOADS = frozenset({"nested_data", "precision_json"})
 
 
 def _strip_markers(text: str, refs: list[str]) -> str:
+    """Remove only marker lines, never content that merely mentions a ref."""
     kept = []
     for line in text.splitlines():
-        if any(ref in line for ref in refs):
-            continue
         if _MARKER_LINE.search(line):
+            continue
+        if line.strip() in refs:
             continue
         kept.append(line)
     return "\n".join(kept)
 
 
-def _meaning_ok(workload: str, original: bytes | None, output: str, refs: list[str]) -> bool:
-    """Workload-specific independent check of the reduced text."""
+@dataclass(frozen=True)
+class _Literal:
+    """One JSON number literal, kept as text with its grammar category."""
+
+    lexeme: str
+    category: str  # "int" | "float"
+
+
+class _Object:
+    """A JSON object as ordered pairs: order and multiplicity stay visible."""
+
+    __slots__ = ("pairs",)
+
+    def __init__(self, pairs: list[tuple[str, object]]) -> None:
+        seen: set[str] = set()
+        for key, _value in pairs:
+            if key in seen:
+                raise ValueError(f"duplicate key {key!r}")
+            seen.add(key)
+        self.pairs = tuple(pairs)
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"non-finite constant {name}")
+
+
+_TYPED_DECODER = json.JSONDecoder(
+    parse_int=lambda text: _Literal(text, "int"),
+    parse_float=lambda text: _Literal(text, "float"),
+    parse_constant=_reject_constant,
+    object_pairs_hook=_Object,
+)
+
+
+def _typed_json(text: str) -> object:
+    value, end = _TYPED_DECODER.raw_decode(text.lstrip())
+    if text.lstrip()[end:].strip():
+        raise ValueError("trailing content")
+    return value
+
+
+def _typed_equal(left: object, right: object) -> bool:
+    if isinstance(left, _Literal) or isinstance(right, _Literal):
+        return (
+            isinstance(left, _Literal)
+            and isinstance(right, _Literal)
+            and left.category == right.category
+            and left.lexeme == right.lexeme
+        )
+    if isinstance(left, _Object) and isinstance(right, _Object):
+        return len(left.pairs) == len(right.pairs) and all(
+            lk == rk and _typed_equal(lv, rv)
+            for (lk, lv), (rk, rv) in zip(left.pairs, right.pairs, strict=True)
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _typed_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, _Object) or isinstance(right, _Object):
+        return False
+    if type(left) is not type(right):  # bool is not int; str is not a number
+        return False
+    return left == right
+
+
+# Decisive evidence is derived from the original bytes, never from a label:
+# the same verifier must judge a request whatever workload name it carries.
+_FAILED_LINE = re.compile(r"^FAILED (\S+)(?: - (.*))?$", re.MULTILINE)
+_ERROR_LINE = re.compile(r"^E\s+(.+)$", re.MULTILINE)
+_COUNT_LINE = re.compile(r"(\d+) (failed|passed|errors?)")
+
+
+def _pytest_evidence(source: str, visible: str) -> bool:
+    for name, detail in _FAILED_LINE.findall(source):
+        if name not in visible:
+            return False
+        if detail and detail.strip() and detail.strip() not in visible:
+            return False
+    for detail in _ERROR_LINE.findall(source):
+        if detail.strip() and detail.strip() not in visible:
+            return False
+    for number, kind in _COUNT_LINE.findall(source):
+        if kind.startswith("fail") and f"{number} {kind}" not in visible:
+            return False
+    return True
+
+
+def _source_evidence(source: str, visible: str) -> bool:
+    symbols = re.findall(r"def (helper_\d+)\(", source)
+    if not all(symbol in visible for symbol in symbols):
+        return False
+    return all(line in visible for line in source.splitlines() if line.strip())
+
+
+def _paths_evidence(source: str, visible: str) -> bool:
+    paths = re.findall(r"src/pkg/module_\d+\.py", source)
+    return all(path in visible for path in paths)
+
+
+def _fixture_kind(source: str) -> str:
+    stripped = source.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            _typed_json(source)
+        except ValueError:
+            pass
+        else:
+            return "json"
+    if _FAILED_LINE.search(source) and _ERROR_LINE.search(source):
+        return "pytest"
+    if re.search(r"def helper_\d+\(", source):
+        return "source"
+    if re.search(r"src/pkg/module_\d+\.py", source):
+        return "paths"
+    return "text"
+
+
+def _meaning_ok(_workload: str, original: bytes | None, output: str, refs: list[str]) -> bool:
+    """Independent check of the reduced text, classified from its content."""
     if original is None:
         return False
     visible = _strip_markers(output, refs)
     if not visible.strip():
         return False
     source = original.decode("utf-8", "replace")
-    if workload in _JSON_WORKLOADS:
+    kind = _fixture_kind(source)
+    if kind == "json":
         try:
-            before = json.loads(source, parse_float=Decimal)
-            after = json.loads(visible, parse_float=Decimal)
-        except (json.JSONDecodeError, ValueError):
+            return _typed_equal(_typed_json(source), _typed_json(visible))
+        except ValueError:
             return False
-        return before == after
+    if kind == "pytest":
+        return _pytest_evidence(source, visible)
+    if kind == "source":
+        return _source_evidence(source, visible)
+    if kind == "paths":
+        return _paths_evidence(source, visible)
     tokens = _TOKEN.findall(visible)
     source_tokens = _TOKEN.findall(source)
     position = 0
@@ -462,6 +614,7 @@ def _verify_requests(
             record["missing_original"] = True
         if record.get("outcome") != "success":
             record["visible_meaning_ok"] = False
+            record["visible_meaning_status"] = "UNPROVEN"
             record["visible_meaning_reason"] = f"outcome:{record.get('outcome')}"
         elif record.get("changed"):
             candidates = list(record.get("blobCandidates") or [])
@@ -487,14 +640,32 @@ def _verify_requests(
             else:
                 record["recovery_ok"] = True
             visible = record.pop("visibleText", None)
-            record["visible_meaning_ok"] = (
-                True
-                if visible is None
-                else _meaning_ok(record.get("workload", ""), original, visible, candidates)
-            )
+            if visible is None:
+                # Absence is UNPROVEN: it never counts as a pass.
+                record["visible_meaning_ok"] = False
+                record["visible_meaning_status"] = "UNPROVEN"
+                record["visible_meaning_reason"] = "missing-visible-text"
+            else:
+                ok = _meaning_ok(record.get("workload", ""), original, visible, candidates)
+                record["visible_meaning_ok"] = ok
+                record["visible_meaning_status"] = "PASS" if ok else "FAIL"
+                if not ok:
+                    record["visible_meaning_reason"] = "mismatch"
         else:
             record["recovery_ok"] = None
-            record["visible_meaning_ok"] = record.get("outputSha256") == record.get("inputSha256")
+            # Pass-through is proven against the parent's own digest of the
+            # original bytes, never against the harness's self-reported one.
+            if original is None:
+                ok = False
+            else:
+                expected = hashlib.sha256(original).hexdigest()
+                ok = (
+                    record.get("inputSha256") == expected and record.get("outputSha256") == expected
+                )
+            record["visible_meaning_ok"] = ok
+            record["visible_meaning_status"] = "PASS" if ok else "FAIL"
+            if not ok:
+                record["visible_meaning_reason"] = "digest-mismatch"
         record.pop("visibleText", None)
         if record["intended"] == "transform" and not record.get("changed"):
             record["unexpected_fallback"] = True
@@ -556,7 +727,12 @@ def _aggregate_verdicts(records: list[dict[str, Any]]) -> dict[str, Any]:
         "visible_meaning_failed": [
             _key_label(_record_key(record)) + ":" + record.get("visible_meaning_reason", "mismatch")
             for record in records
-            if not record.get("visible_meaning_ok")
+            if record.get("visible_meaning_status") == "FAIL"
+        ],
+        "visible_meaning_unproven": [
+            _key_label(_record_key(record)) + ":" + record.get("visible_meaning_reason", "absent")
+            for record in records
+            if record.get("visible_meaning_status") == "UNPROVEN"
         ],
         "unexpected_fallbacks": [
             _key_label(_record_key(record))
@@ -573,7 +749,11 @@ def _aggregate_verdicts(records: list[dict[str, Any]]) -> dict[str, Any]:
         "probes_ok": sum(
             1
             for record in records
-            if record.get("probe") and record.get("changed") and record.get("outcome") == "success"
+            if record.get("probe")
+            and record.get("changed")
+            and record.get("outcome") == "success"
+            and record.get("recovery_ok")
+            and record.get("visible_meaning_ok")
         ),
         "transforms_expected": sum(
             1 for record in records if record.get("intended") == "transform"
@@ -584,6 +764,7 @@ def _aggregate_verdicts(records: list[dict[str, Any]]) -> dict[str, Any]:
             if record.get("intended") == "transform"
             and record.get("changed")
             and record.get("recovery_ok")
+            and record.get("visible_meaning_ok")
         ),
         "recover_refs": sorted(
             {ref for record in changed for ref in record.get("blobCandidates", [])}
@@ -824,6 +1005,20 @@ def _context_tables(tmp: Path, python: str) -> dict[str, Any]:
     bundle = service.build_context(query="shared", max_candidates=64)
     legacy = render_text(bundle)
     adaptive = render_text(bundle, adaptive=True)
+    # The omitted table reuses source refs, so bound the item section first.
+    items_text = adaptive.split("omitted rows (ref,relpath,reason):", 1)[0]
+    item_rows = [line for line in items_text.splitlines() if line.startswith("src_")]
+    body_blocks = re.findall(
+        r"^--- body (\d+) ---\n(.*?)(?=^--- body \d+ ---$|\Z)", items_text, re.M | re.S
+    )
+    expected = {item.relpath: item.body.rstrip("\n") for item in bundle.items}
+    associated = len(item_rows) == len(body_blocks) == len(bundle.items)
+    if associated:
+        for position, (body_id, block) in enumerate(body_blocks):
+            lines = expected.get(item_rows[position].split(",")[1], "").splitlines()
+            if body_id != str(position + 1) or block.splitlines()[: len(lines)] != lines:
+                associated = False
+                break
     return {
         "items": len(bundle.items),
         "omitted": len(bundle.omitted),
@@ -834,6 +1029,12 @@ def _context_tables(tmp: Path, python: str) -> dict[str, Any]:
         "items_table": "items (" in adaptive,
         "all_refs_visible": all(item.ref_id in adaptive for item in bundle.items),
         "all_bodies_visible": all(item.body.rstrip("\n") in adaptive for item in bundle.items),
+        # Membership is not association: each body block must belong to the
+        # row that names its path, in order.
+        "bodies_associated": associated,
+        # L4 items carry null line spans; span exactness is evidenced by the
+        # recovery tests (tests/test_recover.py), not asserted here.
+        "line_spans": "null-for-L4",
     }
 
 
@@ -849,6 +1050,7 @@ REQUIRED_WORKLOADS = (
     "near_limit",
 )
 REQUIRED_RENDERER_WORKLOADS = ("nested_data", "precision_json")
+REQUIRED_HOOKS = ("execute.after", "tool.execute.after")
 REQUIRED_RENDERER_ARMS = (
     "oneshot:legacy",
     "oneshot:adaptive",
@@ -883,14 +1085,38 @@ def _summary_problems(scope: str, label: str, summary: Any) -> tuple[list[str], 
     malformed: list[str] = []
     if not isinstance(summary, dict):
         return integrity, [f"{scope}/{label}: missing arm summary"]
-    for field in ("requests", "unique_keys", "p50_ms", "p95_ms", "fallback_rate"):
-        if not _finite(summary.get(field)):
+    numeric = (
+        "requests",
+        "unique_keys",
+        "p50_ms",
+        "p95_ms",
+        "fallback_rate",
+        "transforms_expected",
+        "transforms_verified",
+        "recovery_checked",
+        "recovery_verified",
+        "transformed",
+        "probes",
+        "probes_ok",
+    )
+    for field in numeric:
+        value = summary.get(field)
+        if not _finite(value):
             malformed.append(f"{scope}/{label}: missing or malformed {field}")
-    for field in ("transforms_expected", "transforms_verified"):
-        if not _finite(summary.get(field)):
-            malformed.append(f"{scope}/{label}: missing or malformed {field}")
+        elif value < 0:
+            malformed.append(f"{scope}/{label}: negative {field}")
     if malformed:
         return integrity, malformed
+    if summary["fallback_rate"] > 1:
+        malformed.append(f"{scope}/{label}: fallback_rate outside [0, 1]")
+    if summary["p50_ms"] > summary["p95_ms"]:
+        malformed.append(f"{scope}/{label}: p50_ms above p95_ms (inconsistent percentiles)")
+    if summary["transforms_verified"] > summary["transforms_expected"]:
+        integrity.append(f"{scope}/{label}: more transforms verified than expected")
+    if summary["recovery_verified"] > summary["recovery_checked"]:
+        integrity.append(f"{scope}/{label}: more recoveries verified than checked")
+    if summary["probes_ok"] > summary["probes"]:
+        integrity.append(f"{scope}/{label}: more probes succeeded than ran")
     if summary["transforms_verified"] != summary["transforms_expected"]:
         integrity.append(f"{scope}/{label}: expected transform did not succeed")
     if summary["requests"] <= 0:
@@ -903,6 +1129,10 @@ def _summary_problems(scope: str, label: str, summary: Any) -> tuple[list[str], 
         integrity.append(f"{scope}/{label}: recovery mismatch")
     if summary.get("visible_meaning_failed"):
         integrity.append(f"{scope}/{label}: changed visible meaning")
+    if summary.get("visible_meaning_unproven"):
+        malformed.append(f"{scope}/{label}: visible meaning unproven")
+    if summary.get("unexpected_transforms"):
+        integrity.append(f"{scope}/{label}: unexpected transform on a pass-intended request")
     if summary.get("unexpected_fallbacks"):
         integrity.append(f"{scope}/{label}: expected transform did not succeed")
     if summary.get("transformed", 0) > 0 and summary.get("recovery_checked", 0) == 0:
@@ -925,7 +1155,9 @@ def _expected_burst(name: str) -> int:
     return burst - (8 if burst >= 40 else 1)
 
 
-def qualification(report: dict[str, Any], *, quick: bool = False) -> dict[str, Any]:
+def qualification(
+    report: dict[str, Any], *, quick: bool = False, expected_digest: str | None = None
+) -> dict[str, Any]:
     """Evidence-driven qualification with a separate status per configuration.
 
     Old reports without request-level proof are incomplete, not promotable.
@@ -945,6 +1177,14 @@ def qualification(report: dict[str, Any], *, quick: bool = False) -> dict[str, A
         )
     if report.get("evidence_kind") != "measured":
         insufficient.append("synthetic-only evidence cannot qualify a default")
+    versions = report.get("versions")
+    digest = versions.get("diff_digest") if isinstance(versions, dict) else None
+    if not isinstance(digest, str) or not digest:
+        insufficient.append("missing candidate digest in versions")
+    elif expected_digest is not None and digest != expected_digest:
+        insufficient.append(
+            f"stale candidate digest {digest[:12]}…: the report was not produced by this checkout"
+        )
     if quick:
         insufficient.append("quick run cannot qualify a default")
     pairs = report.get("pairs")
@@ -1029,6 +1269,19 @@ def qualification(report: dict[str, Any], *, quick: bool = False) -> dict[str, A
         scope_reasons("worker:legacy").extend(integrity)
         insufficient.extend(malformed)
 
+    hook_runs = report.get("hook_runs")
+    if not isinstance(hook_runs, dict):
+        insufficient.append("missing hook_runs section")
+        hook_runs = {}
+    for hook_name in REQUIRED_HOOKS:
+        summary = hook_runs.get(hook_name)
+        if not isinstance(summary, dict):
+            insufficient.append(f"missing hook run {hook_name}")
+            continue
+        integrity, malformed = _summary_problems(f"hook:{hook_name}", hook_name, summary)
+        scope_reasons("oneshot:adaptive").extend(integrity)
+        insufficient.extend(malformed)
+
     renderer_paired = report.get("renderer_paired")
     if not isinstance(renderer_paired, dict):
         insufficient.append("missing renderer_paired section")
@@ -1072,6 +1325,9 @@ def qualification(report: dict[str, Any], *, quick: bool = False) -> dict[str, A
         if not isinstance(arms, dict):
             insufficient.append(f"missing renderer_matrix workload {name}")
             continue
+        for arm_name in arms:
+            if arm_name not in REQUIRED_RENDERER_ARMS:
+                renderer.append(f"renderer {name}: unexpected renderer arm {arm_name}")
         for arm_name in REQUIRED_RENDERER_ARMS:
             summary = arms.get(arm_name)
             transport_name, _, renderer_name = arm_name.partition(":")
@@ -1115,6 +1371,8 @@ def qualification(report: dict[str, Any], *, quick: bool = False) -> dict[str, A
             renderer.append("context tables: references missing")
         if tables.get("all_bodies_visible") is not True:
             renderer.append("context tables: bodies missing")
+        if tables.get("bodies_associated") is not True:
+            renderer.append("context tables: body association mismatch")
         if _finite(tables.get("adaptive_bytes")) and _finite(tables.get("legacy_bytes")):
             if tables["adaptive_bytes"] > tables["legacy_bytes"]:
                 renderer.append("context tables: adaptive grew model-visible bytes")
@@ -1178,6 +1436,49 @@ def _dedupe(reasons: list[str]) -> list[str]:
 def qualification_reasons(report: dict[str, Any], *, quick: bool = False) -> list[str]:
     """Flattened reasons from the versioned qualification report."""
     return qualification(report, quick=quick)["reasons"]
+
+
+def _hook_runs(
+    work: Path,
+    ws: Path,
+    python: str,
+    data: dict[str, str],
+    wrapper_log: Path,
+    cache: dict[str, bytes | None],
+) -> dict[str, Any]:
+    """One real run per hook generation: V2 execute.after and V1 tool.execute.after."""
+    text = data["nested_data"]
+    results: dict[str, Any] = {}
+    for hook in REQUIRED_HOOKS:
+        run = _run_bridge(
+            work,
+            ws,
+            python,
+            "oneshot",
+            [text] * 3,
+            warmup=1,
+            concurrency=1,
+            wrapper_log=wrapper_log,
+            adaptive=True,
+            phase="hook_runs",
+            workload="nested_data",
+            trial=0,
+            hook=hook,
+        )
+        _verify_run(
+            ws,
+            run,
+            [text] * 3,
+            lambda record: _intended_action("nested_data", record["renderer"]),
+            cache=cache,
+        )
+        results[hook] = _summarize(_merge([run]))
+    return results
+
+
+def _serialize_report(report: dict[str, Any]) -> str:
+    """The one real writer; the reader is json.loads (tested as a round trip)."""
+    return json.dumps(report, indent=2, sort_keys=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1293,6 +1594,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         report["mixed_burst"] = _mixed_oversized_burst(work, ws, python, data, wrapper_log, cache)
         report["context_tables"] = _context_tables(tmp, python)
+        report["hook_runs"] = _hook_runs(work, ws, python, data, wrapper_log, cache)
 
         # Sustained-run leak check: long warm worker run, RSS growth bounded.
         sustained_inputs = [data["verbose_test_failure"]] * 200
@@ -1327,11 +1629,8 @@ def main(argv: list[str] | None = None) -> int:
     # Qualification: promotable defaults only with evidence; never enable here.
     report["qualification"] = qualification(report, quick=args.quick)
 
-    text = json.dumps(report, indent=2, sort_keys=True)
-    if args.json:
-        print(text)
-    else:
-        print(text)
+    text = _serialize_report(report)
+    print(text)
     return 0
 
 

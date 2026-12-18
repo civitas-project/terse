@@ -149,9 +149,9 @@ Exposes exactly two read-only query tools:
 | `TERSE_EVAL_RECORD_DECISIONS=1` | Save per-message optimization decisions in SQLite for benchmark audits |
 | `TERSE_EVAL_RUN_ID=<id>` | Correlate MCP `recover` telemetry to a benchmark run ID |
 | `TERSE_LIVE_EVAL=1` | Explicit authorization for a live (paid) evaluation; refused without it |
-| `TERSE_EVAL_MODEL=<model>` | Model used by a live evaluation |
-| `TERSE_EVAL_MAX_TOKENS=<n>` | Live spend limit (required together with the wall limit) |
-| `TERSE_EVAL_MAX_WALL_SECONDS=<n>` | Live wall-time limit (required together with the token limit) |
+| `TERSE_EVAL_MODEL=<model>` | Model used by a live evaluation; passing a different `--model` is a conflict and refuses the run |
+| `TERSE_EVAL_MAX_TOKENS=<n>` | Live spend limit for the shared budget ledger (required together with the wall limit; a value that the agent command cannot enforce is reported as a soft threshold, and strict live mode is refused) |
+| `TERSE_EVAL_MAX_WALL_SECONDS=<n>` | One monotonic run deadline shared by both arms, all trials and retries (required together with the token limit) |
 
 ---
 

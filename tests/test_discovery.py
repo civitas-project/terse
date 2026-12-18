@@ -189,3 +189,13 @@ def test_fifo_never_blocks_a_contained_read(tmp_path) -> None:
         env=env,
     )
     assert proc.stdout.strip() == "refused", proc.stderr[-500:]
+
+
+def test_dotfiles_are_discovered_except_denied_secrets(tmp_path) -> None:
+    (tmp_path / ".hidden.py").write_text("x = 1\n")
+    (tmp_path / ".env").write_text("SECRET=1\n")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / ".nested").mkdir()
+    (tmp_path / "pkg" / ".nested" / "mod.py").write_text("y = 2\n")
+    result = run_discover(tmp_path)
+    assert relpaths(result) == [".hidden.py", "pkg/.nested/mod.py"]

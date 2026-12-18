@@ -206,7 +206,12 @@ def validate_token_semantics(
             )
         if event.reasoning_subset_of_output and event.reasoning_tokens > event.output_tokens:
             violations.append(f"reasoning {event.reasoning_tokens} > output {event.output_tokens}")
-        normalized = normalize_event_total(event)
+        try:
+            normalized = normalize_event_total(event)
+        except ValueError:
+            # Impossible counters are already recorded as violations above;
+            # a validator reports them instead of crashing on provider data.
+            normalized = None
         if (
             not event.cached_subset_of_input
             and not event.reasoning_subset_of_output
@@ -2889,6 +2894,7 @@ def _run_in_sandbox(
     env_extra: dict[str, str] | None = None,
     stdin: str | None = None,
     read_only: tuple[Path, ...] = (),
+    timeout: float | None = 180,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         _sandbox_argv(command, workspace=workspace, home=home, read_only=read_only),
@@ -2896,7 +2902,7 @@ def _run_in_sandbox(
         input=stdin,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=timeout,
         env=_sandbox_env(home=home, extra=env_extra or {}),
         check=False,
     )

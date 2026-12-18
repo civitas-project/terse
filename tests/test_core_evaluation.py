@@ -1,5 +1,7 @@
 """Evaluation core: usage normalization without double counting (ARCH §11)."""
 
+import pytest
+
 from terse.core.evaluation import (
     UsageEvent,
     aggregate_attempts,
@@ -53,7 +55,7 @@ def test_unavailable_usage_is_missing_never_zero() -> None:
 
 
 def test_streaming_snapshots_deduplicated_by_request() -> None:
-    small = ev(input_tokens=10, output_tokens=5)
+    small = ev(input_tokens=10, output_tokens=5, cached=0, reasoning=0)
     big = ev(input_tokens=100, output_tokens=50)
     agg = aggregate_attempts([small, big])
     assert agg.total_tokens == 150
@@ -63,6 +65,75 @@ def test_streaming_snapshots_deduplicated_by_request() -> None:
 def test_failed_attempts_count_toward_total() -> None:
     agg = aggregate_attempts([ev(request_id="r1"), ev(request_id="r2", outcome="failure")])
     assert agg.total_tokens == 300
+
+
+def test_conflicting_total_below_components_is_rejected() -> None:
+    # The provider total cannot be smaller than the components it summarises.
+    event = ev(input_tokens=10, output_tokens=0, cached=0, reasoning=0, total_tokens=5)
+    with pytest.raises(ValueError):
+        normalize_event_total(event)
+
+
+def test_negative_counters_are_rejected() -> None:
+    with pytest.raises(ValueError):
+        normalize_event_total(ev(input_tokens=-1))
+    with pytest.raises(ValueError):
+        normalize_event_total(ev(total_tokens=-5))
+
+
+def test_subset_violation_is_rejected() -> None:
+    # A category declared a subset cannot exceed its superset.
+    with pytest.raises(ValueError):
+        normalize_event_total(ev(input_tokens=10, cached=40))
+    with pytest.raises(ValueError):
+        normalize_event_total(ev(output_tokens=5, reasoning=10))
+
+
+def test_total_only_event_is_counted():
+    event = ev(input_tokens=0, output_tokens=0, cached=0, reasoning=0, total_tokens=321)
+    assert normalize_event_total(event) == 321
+    agg = aggregate_attempts([event])
+    assert agg.total_tokens == 321
+    assert agg.coverage == 1.0
+
+
+def test_explicitly_measured_zero_is_known_zero_not_missing() -> None:
+    event = ev(input_tokens=0, output_tokens=0, cached=0, reasoning=0, total_tokens=0)
+    assert normalize_event_total(event) == 0
+    agg = aggregate_attempts([event])
+    assert (agg.counted, agg.missing, agg.total_tokens) == (1, 0, 0)
+
+
+def test_partial_aggregation_has_no_full_total() -> None:
+    agg = aggregate_attempts([ev(), ev(request_id="r2", provenance="unavailable")])
+    assert agg.total_tokens == 150  # known subtotal only
+    assert agg.full_total is None
+    assert agg.coverage == 0.5
+
+
+def test_brief_disjoint_and_subset_totals() -> None:
+    base = dict(input_tokens=100, output_tokens=20, cached=40, reasoning=10)
+    assert normalize_event_total(ev(**base)) == 120  # both extras already included
+    assert (
+        normalize_event_total(
+            ev(**base, cached_subset_of_input=False, reasoning_subset_of_output=False)
+        )
+        == 170  # every disjoint category added once
+    )
+
+
+def test_mixed_subset_conventions_aggregate_independently() -> None:
+    subset = ev(request_id="r1", output_tokens=20)
+    disjoint = ev(
+        request_id="r2",
+        output_tokens=20,
+        cached_subset_of_input=False,
+        reasoning_subset_of_output=False,
+    )
+    agg = aggregate_attempts([subset, disjoint])
+    assert agg.total_tokens == 120 + 170
+    assert agg.counted == 2
+    assert agg.coverage == 1.0
 
 
 def test_tokens_per_accepted_undefined_without_accepted() -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ def _load_benchmark() -> Any:
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -121,9 +123,15 @@ def _report() -> dict[str, Any]:
         "context_tables": {
             "all_refs_visible": True,
             "all_bodies_visible": True,
+            "bodies_associated": True,
             "legacy_bytes": 1000,
             "adaptive_bytes": 900,
         },
+        "hook_runs": {
+            "execute.after": _summary(requests=5),
+            "tool.execute.after": _summary(requests=5),
+        },
+        "versions": {"terse_head": "f" * 40, "diff_digest": "d" * 64},
     }
 
 
@@ -304,3 +312,82 @@ def test_oversized_payload_changed_blocks() -> None:
     report = _report()
     report["mixed_burst"]["oneshot:big-last"]["oversized_unchanged"] = False
     assert any("oversized payload was not left unchanged" in r for r in _reasons(report))
+
+
+# -- M25-M32 audit: every gate rule is mutated one field at a time -----------
+
+
+def test_unexpected_transform_blocks() -> None:
+    report = _report()
+    report["workloads"]["short_pass"]["sequential"]["worker"]["unexpected_transforms"] = [
+        "short_pass/sequential/worker/legacy/trial0/#0"
+    ]
+    assert any("unexpected transform" in r for r in _reasons(report))
+
+
+def test_negative_counts_are_incomplete() -> None:
+    report = _report()
+    arm = report["workloads"]["nested_data"]["sequential"]["worker"]
+    arm["transforms_expected"] = -1
+    arm["transforms_verified"] = -1
+    assert any("negative" in r for r in _reasons(report))
+    assert set(_all_status(report).values()) == {"insufficient evidence"}
+
+
+def test_inconsistent_percentiles_are_incomplete() -> None:
+    report = _report()
+    arm = report["workloads"]["nested_data"]["sequential"]["worker"]
+    arm["p50_ms"] = 30.0
+    arm["p95_ms"] = 20.0
+    assert any("percentile" in r for r in _reasons(report))
+
+
+def test_unproven_visible_meaning_is_incomplete() -> None:
+    report = _report()
+    arm = report["workloads"]["nested_data"]["sequential"]["worker"]
+    arm["visible_meaning_unproven"] = ["x:#0:missing-visible-text"]
+    assert any("visible meaning unproven" in r for r in _reasons(report))
+
+
+def test_missing_v1_hook_run_is_incomplete() -> None:
+    report = _report()
+    del report["hook_runs"]["tool.execute.after"]
+    assert any("hook run tool.execute.after" in r for r in _reasons(report))
+
+
+def test_unknown_renderer_arm_is_rejected() -> None:
+    report = _report()
+    report["renderer_matrix"]["nested_data"]["oneshot:extra"] = _summary()
+    assert any("unexpected renderer arm" in r for r in _reasons(report))
+
+
+def test_two_faults_keep_both_reasons() -> None:
+    report = _report()
+    report["workloads"]["nested_data"]["sequential"]["worker"]["unique_keys"] = 599
+    report["workloads"]["nested_data"]["sequential"]["worker"]["recovery_failed"] = ["x:#0"]
+    reasons = _reasons(report)
+    assert any("duplicate or absent request IDs" in r for r in reasons)
+    assert any("recovery mismatch" in r for r in reasons)
+
+
+def test_stale_candidate_digest_is_incomplete() -> None:
+    report = _report()
+    assert BENCH.qualification(report, expected_digest="d" * 64)["reasons"] == []
+    stale = BENCH.qualification(report, expected_digest="e" * 64)
+    assert any("candidate digest" in r for r in stale["reasons"])
+
+
+def test_report_roundtrip_through_the_real_writer() -> None:
+    import json
+
+    report = _report()
+    text = BENCH._serialize_report(report)
+    again = json.loads(text)
+    assert again == report
+    assert _reasons(again) == _reasons(report)
+
+
+def test_context_tables_body_association_blocks() -> None:
+    report = _report()
+    report["context_tables"]["bodies_associated"] = False
+    assert any("body association" in r for r in _reasons(report))
