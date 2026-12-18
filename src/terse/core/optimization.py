@@ -1365,7 +1365,12 @@ def transform_tool_output(
         return _pass(evidence, "unknown", "sensitive content")
     if evidence.effective_status() == "unknown":
         return _pass(evidence, "unknown", "missing structured status")
-    size = len(output.encode("utf-8"))
+    try:
+        encoded = output.encode("utf-8")
+    except UnicodeEncodeError:
+        # Unpaired surrogates are not valid UTF-8: keep the original text.
+        return _pass(evidence, "unknown", "invalid unicode")
+    size = len(encoded)
     if not recoverable:
         return _pass(evidence, "unknown", "original not recoverable")
     if size <= min_bytes:

@@ -5,6 +5,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
+
+import pytest
 
 from terse.core.rendering import (
     RenderDecision,
@@ -151,6 +154,130 @@ def test_render_json_text_only_for_structured_payloads() -> None:
     assert json.loads(decision.text) == json.loads(payload)
     assert render_json_text("plain shell output").mode == "legacy"
     assert render_json_text('{"a": 1}').mode == "legacy"  # no gain
+
+
+# -- M10: exact JSON literals (no float round-trip) ---------------------------
+
+
+def numeric_fixture(literal: str) -> str:
+    return (
+        "[\n"
+        + ",\n".join(
+            '    {   "n":    ' + literal + ',     "line":    ' + str(i) + "     }"
+            for i in range(160)
+        )
+        + "\n]"
+    )
+
+
+@pytest.mark.parametrize(
+    "literal",
+    ["1e-400", "1e400", "1.234567890123456789", "-0", "-0.000", "1.20E+003", "9007199254740993"],
+)
+def test_render_json_text_preserves_numeric_lexemes(literal: str) -> None:
+    source = numeric_fixture(literal)
+    decision = render_json_text(source)
+    assert decision.mode == "adaptive", decision.reason
+    assert re.findall(r'"n":([^,}]+)', decision.text) == [literal] * 160
+
+    # Independent oracle: numbers arrive as tagged literal strings.
+    def tagged_int(text: str) -> str:
+        return f"int:{text}"
+
+    def tagged_float(text: str) -> str:
+        return f"float:{text}"
+
+    expected = json.loads(source, parse_int=tagged_int, parse_float=tagged_float)
+    actual = json.loads(decision.text, parse_int=tagged_int, parse_float=tagged_float)
+    assert actual == expected
+
+
+def test_render_json_text_preserves_string_tokens() -> None:
+    values = [
+        "has spaces  and\ttabs",
+        'quote " and backslash \\ inside',
+        "C:\\temp\\path",
+        "https://example.test/a?b=c&d=e",
+        "12345",
+        "日本語 émoji 🚀",
+        "line1\nline2",
+    ]
+    source = (
+        "[\n"
+        + ",\n".join(
+            '    {   "s":    ' + json.dumps(value, ensure_ascii=False) + "   }" for value in values
+        )
+        + "\n]"
+    )
+    decision = render_json_text(source)
+    assert decision.mode == "adaptive", decision.reason
+    assert json.loads(decision.text) == json.loads(source)
+    for value in values:
+        assert json.dumps(value, ensure_ascii=False) in decision.text
+
+
+def test_render_json_text_keeps_key_spelling_and_order() -> None:
+    source = '{\n  "Zeta": 1,\n  "\\u0061lpha": 2,\n  "beta": 3\n}'
+    decision = render_json_text(source)
+    assert decision.mode == "adaptive"
+    assert decision.text == '{"Zeta":1,"\\u0061lpha":2,"beta":3}'
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"a": 1, "a": 2}',
+        '{"a": 1, "\\u0061": 2}',
+        '{"a": NaN}',
+        '{"a": Infinity}',
+        '{"a": -Infinity}',
+        '{"a": 01}',
+        '{"a": 1.}',
+        '{"a": 1e}',
+        '{"a": +1}',
+        '{"a": 1} trailing',
+        '{"a": "\\ud800"}',
+        '{"a": "\\q"}',
+        "[" * 40 + "]" * 40,
+        "{",
+        "",
+    ],
+)
+def test_render_json_text_falls_back_on_invalid_or_ambiguous(bad: str) -> None:
+    decision = render_json_text(bad)
+    assert decision.mode == "legacy"
+    assert decision.text == bad
+
+
+def test_render_json_text_prefers_legacy_when_already_compact() -> None:
+    compact = '{"a":1,"b":[1,2,3]}'
+    assert render_json_text(compact).mode == "legacy"
+
+
+def test_render_json_text_keeps_whitespace_inside_strings() -> None:
+    source = '{ "a": "  padded  ", "b": [ 1, 2 ] }'
+    decision = render_json_text(source)
+    assert decision.mode == "adaptive"
+    assert decision.text == '{"a":"  padded  ","b":[1,2]}'
+
+
+def test_render_json_text_bounds_before_parsing() -> None:
+    huge = '{"a": "' + "x" * (300 * 1024) + '"}'
+    decision = render_json_text(huge)
+    assert decision.mode == "legacy"
+    assert decision.text == huge
+
+
+def test_transform_tool_output_unpaired_surrogate_passes_through() -> None:
+    from terse.core.optimization import ExecutionEvidence, transform_tool_output
+
+    source = '{"broken": "' + "\ud800" + '", "pad": "' + "x" * 2000 + '"}'
+    evidence = ExecutionEvidence(
+        tool="bash", output=source, exit_code=0, status="success", command="cat report.json"
+    )
+    result = transform_tool_output(evidence, recoverable=True, min_bytes=0, adaptive=True)
+    assert result.action == "pass"
+    assert result.output == source
 
 
 # -- Logs and unknown input ---------------------------------------------------

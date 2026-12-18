@@ -28,6 +28,7 @@ interface BridgeOptions {
   timeoutMs?: unknown
   snapshotOriginal?: unknown
   transport?: unknown
+  adaptiveRendering?: unknown
 }
 
 interface FilterReply {
@@ -45,6 +46,9 @@ const WORKER_RESTART_BASE_MS = 250
 const WORKER_RESTART_MAX_MS = 5_000
 const WORKER_DISPOSE_GRACE_MS = 250
 const RECOVER_REF_PATTERN = /^blob:[0-9a-f]{64}$/
+// Smallest possible request envelope (id/op/type keys plus an empty payload):
+// a strict lower bound used before serializing an arbitrarily large payload.
+const WORKER_MIN_ENVELOPE_BYTES = 64
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -65,6 +69,12 @@ function timeoutMs(options: BridgeOptions): number {
 
 function workerTransport(options: BridgeOptions): boolean {
   return options.transport === "worker"
+}
+
+function adaptiveRendering(options: BridgeOptions): boolean {
+  // Only the literal boolean true enables the renderer; strings and other
+  // truthy values are ignored, and tool metadata is never consulted.
+  return options.adaptiveRendering === true
 }
 
 async function runTerse(
@@ -155,7 +165,7 @@ async function runTerse(
 
 type WorkerOutcome =
   | { kind: "reply"; reply: JsonRecord }
-  | { kind: "not_dispatched"; reason: "startup" | "saturated" | "expired" }
+  | { kind: "not_dispatched"; reason: "startup" | "saturated" | "expired" | "oversized" }
   | { kind: "failed" }
 
 interface PendingJob {
@@ -382,16 +392,34 @@ class WorkerClient {
 
   request(payload: JsonRecord, timeout: number): Promise<WorkerOutcome> {
     if (this.disposed) return Promise.resolve({ kind: "not_dispatched", reason: "startup" })
+    // The absolute deadline is captured before any serialization work.
+    const deadline = Date.now() + timeout
+    // Cheap lower bound: JSON escaping can only grow a string, so the raw
+    // UTF-8 bytes of the largest payload fields already bound the frame.
+    // This rejects multi-megabyte payloads before they are serialized.
+    let rawBytes = 0
+    for (const key of ["output", "command"]) {
+      const value = payload[key]
+      if (typeof value === "string") rawBytes += Buffer.byteLength(value, "utf-8")
+    }
+    if (rawBytes + WORKER_MIN_ENVELOPE_BYTES > WORKER_MAX_FRAME_BYTES) {
+      // Rejected before queue admission, timers, worker start or pipe writes.
+      return Promise.resolve({ kind: "not_dispatched", reason: "oversized" })
+    }
     const id = `w${this.generation}-${this.sequence++}`
     const frame: JsonRecord = { v: 1, type: "request", id, op: "filter", payload }
-    // Serialize once: the frame is written verbatim later.
-    const data = Buffer.from(JSON.stringify(frame) + "\n", "utf-8")
+    // Serialize once. The complete UTF-8 envelope excluding the terminating
+    // LF is exactly the unit Python's FrameSplitter bounds.
+    const json = JSON.stringify(frame)
+    if (Buffer.byteLength(json, "utf-8") > WORKER_MAX_FRAME_BYTES) {
+      return Promise.resolve({ kind: "not_dispatched", reason: "oversized" })
+    }
+    const data = Buffer.from(json + "\n", "utf-8")
     const bytes = data.length
     if (this.queue.length >= WORKER_MAX_QUEUE_JOBS || this.queuedBytes + bytes > WORKER_MAX_QUEUE_BYTES) {
       // Saturation: the native result is returned without dispatching.
       return Promise.resolve({ kind: "not_dispatched", reason: "saturated" })
     }
-    const deadline = Date.now() + timeout
     return new Promise<WorkerOutcome>((resolve) => {
       const job: PendingJob = { id, data, bytes, deadline, resolve, settled: false }
       job.timer = setTimeout(() => this.onDeadline(job), timeout)
@@ -736,6 +764,7 @@ async function maybeTransform(
     output: text,
     snapshot_original: options.snapshotOriginal === true,
   }
+  if (adaptiveRendering(options)) requestPayload.adaptive = true
   if (client !== null) delete requestPayload.workspace
   const limit = timeoutMs(options)
   const started = Date.now()

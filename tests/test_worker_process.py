@@ -341,3 +341,92 @@ def test_worker_matches_one_shot_decision(tmp_path: Path, content: str) -> None:
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+# -- M10: exact JSON literals survive every real transport -------------------
+
+NUMERIC_LITERALS = (
+    "1e-400",
+    "1e400",
+    "1.234567890123456789",
+    "-0",
+    "-0.000",
+    "1.20E+003",
+    "9007199254740993",
+)
+
+
+def _numeric_json(literal: str) -> str:
+    return (
+        "[\n"
+        + ",\n".join(
+            '    {   "n":    ' + literal + ',     "line":    ' + str(i) + "     }"
+            for i in range(160)
+        )
+        + "\n]"
+    )
+
+
+def _adaptive_payload(source: str) -> dict[str, Any]:
+    return {
+        "tool": "bash",
+        "command": "cat report.json",
+        "output": source,
+        "status": "success",
+        "exit_code": 0,
+        "snapshot_original": True,
+        "adaptive": True,
+    }
+
+
+def _oneshot(workspace: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    proc = subprocess.run(
+        [sys.executable, "-m", "terse", "filter-output", "--workspace", str(workspace)],
+        input=json.dumps(payload).encode(),
+        capture_output=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+@pytest.mark.parametrize("literal", NUMERIC_LITERALS)
+def test_oneshot_and_worker_preserve_numeric_literals(tmp_path: Path, literal: str) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    source = _numeric_json(literal)
+    payload = _adaptive_payload(source)
+    oneshot = _oneshot(workspace, payload)
+    assert oneshot["action"] == "transform", oneshot
+    visible, _, _ = oneshot["output"].partition("\nOriginal authorized output:")
+    assert re.findall(r'"n":([^,}]+)', visible) == [literal] * 160
+    service = TerseService(workspace)
+    recovered = service.recover(oneshot["recover_ref"])
+    assert recovered.status == "ok" and recovered.data == source.encode()
+
+    proc = _start(workspace)
+    assert _read_frame(proc) == {"v": 1, "type": "ready"}
+    try:
+        _send(proc, _request("m10-1", payload))
+        reply = _read_frame(proc)
+        assert reply["action"] == "transform"
+        assert reply["output"] == oneshot["output"]
+        assert reply["recover_ref"] == oneshot["recover_ref"]
+        _shutdown(proc)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_oneshot_unpaired_surrogate_passes_through(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    source = '{"broken": "' + "\ud800" + '", "pad": "' + "x" * 2000 + '"}'
+    proc = subprocess.run(
+        [sys.executable, "-m", "terse", "filter-output", "--workspace", str(workspace)],
+        input=json.dumps(_adaptive_payload(source)).encode(),
+        capture_output=True,
+        check=True,
+    )
+    reply = json.loads(proc.stdout)
+    assert reply["action"] == "pass"
+    assert reply["output"] == source

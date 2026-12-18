@@ -69,14 +69,39 @@ uv run terse setup --harness opencode --workspace /path/to/your-project
 
 ### Transport: One-Shot (Default) or Persistent Worker
 
-The bridge accepts a `transport` plugin option:
+The bridge accepts these plugin options:
 
-- `"oneshot"` (default, unchanged): one bounded `python -m terse filter-output` child per tool result.
-- `"worker"`: one persistent `python -m terse worker --workspace ROOT` child per plugin instance, speaking NDJSON v1 over the private pipe. The workspace is bound once at startup; per-message workspace overrides are rejected. One request is in flight at a time with a bounded FIFO (16 jobs / 16 MiB), monotonic IDs per worker generation, a single deadline covering startup and queue wait, and bounded restart backoff.
+- `transport`: `"oneshot"` (default, unchanged) or `"worker"`.
+  - `"oneshot"`: one bounded `python -m terse filter-output` child per tool result.
+  - `"worker"`: one persistent `python -m terse worker --workspace ROOT` child per plugin instance, speaking NDJSON v1 over the private pipe. The workspace is bound once at startup; per-message workspace overrides are rejected. One request is in flight at a time with a bounded FIFO (16 jobs / 16 MiB), monotonic IDs per worker generation, a single deadline covering startup and queue wait, and bounded restart backoff.
+- `adaptiveRendering`: optional boolean, default `false`. Only the literal boolean `true` enables it; the string `"true"` and other truthy values are ignored, and tool metadata is never consulted. It forwards the private `adaptive` field on the same request path for both plugin generations (V1 and V2) and both transports, including the permitted startup fallback to one-shot.
 
-Both options still require `enabled: true`, and snapshots still require `snapshotOriginal: true`; neither gate changes.
+Transport and renderer are independent opt-ins: selecting the worker transport never enables adaptive rendering, and enabling adaptive rendering never selects a transport. Both still require `enabled: true`, and reductions still require `snapshotOriginal: true`.
 
-**Rollback:** set `transport` back to `"oneshot"` (or remove it), then reload OpenCode. For V2 the setup teardown shuts the worker down; for V1 the worker exits on idle timeout or stdin EOF and never keeps the host process alive. A crashed worker is reaped and replaced on a later request; an in-flight operation is never replayed.
+Example `opencode.json` entry (V2 plugin format; options are passed through the `plugins` entry object):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "./.opencode/plugins/terse",
+      "options": {
+        "enabled": true,
+        "snapshotOriginal": true,
+        "transport": "worker",
+        "adaptiveRendering": true
+      }
+    }
+  ]
+}
+```
+
+The installer only owns the bridge file and the `mcp.terse` entry: manual plugin options, unrelated keys and backups under `.terse/backups/` survive setup, upgrade and uninstall.
+
+**Bounded worker frames:** the private worker protocol bounds each frame at 8 MiB of encoded UTF-8 JSON (excluding the terminating LF) while the queue may hold 16 MiB in aggregate. The bridge measures the complete serialized envelope - escapes, ID and metadata included - and rejects an oversized job locally before queue admission, timer creation, worker start or pipe writes; it is never retried through one-shot. A malformed frame *from* the worker remains fatal to that generation.
+
+**Rollback:** set `transport` back to `"oneshot"` (or remove it) and `adaptiveRendering` to `false` (or remove it), then reload OpenCode. For V2 the setup teardown shuts the worker down; for V1 the worker exits on idle timeout or stdin EOF and never keeps the host process alive. A crashed worker is reaped and replaced on a later request; an in-flight operation is never replayed.
 
 ### Run With the Local Proxy
 

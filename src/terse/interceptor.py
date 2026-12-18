@@ -1216,6 +1216,7 @@ class RequestInterceptor:
                     self._service_instance().build_grounding_pack_with_meta,
                     user_text,
                     budget_tokens=self.config.grounding_budget_tokens,
+                    adaptive=self.config.adaptive_rendering,
                 )
             except Exception:  # noqa: BLE001 - grounding is strictly additive
                 return None, ()

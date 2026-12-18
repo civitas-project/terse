@@ -109,7 +109,7 @@ Additional proxy flags:
 - `--no-active-context` / `--no-prune-tools` (fall back to conservative tool-output reduction only)
 - `--protocol-caching` / `--no-protocol-caching` (enabled automatically on Anthropic `/v1/messages` when active context is enabled)
 - `--stateful-responses` (opt-in `/v1/responses` delta continuation via `previous_response_id`)
-- `--adaptive-rendering` / `--no-adaptive-rendering` (opt-in compact rendering of eligible structured tool output; legacy stays the default and the fallback)
+- `--adaptive-rendering` / `--no-adaptive-rendering` (opt-in compact rendering of eligible structured tool output; legacy stays the default and the fallback). For raw JSON, only whitespace outside strings is removed after strict validation: numeric lexemes (`1e-400`, `-0`, `1.234567890123456789`), escapes, Unicode, key spelling and key order are preserved exactly; duplicate keys, non-finite constants, invalid syntax or unpaired surrogates keep the original text.
 - `--record <path>`, `--record-decisions`
 
 `terse context` also accepts `--adaptive-rendering` for its text output; the versioned `--json` envelope is unchanged.

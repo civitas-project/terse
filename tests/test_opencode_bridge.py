@@ -11,6 +11,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from terse.application import TerseService
+
 REPO = Path(__file__).resolve().parent.parent
 
 PYTEST_BIG = (
@@ -192,6 +196,199 @@ if (mode === "disabled") {
   out.results = [String(e1.result).slice(0, 20), String(e2.result).slice(0, 20)];
   if (typeof t1 === "function") await t1();
   if (typeof t2 === "function") await t2();
+} else if (mode === "capture_request") {
+  const transport = process.env.TERSE_CAPTURE_TRANSPORT ?? "oneshot";
+  const options = {
+    enabled: true, pythonCommand: process.env.TERSE_FAKE_PYTHON,
+    snapshotOriginal: true, timeoutMs: 15000, transport,
+  };
+  if (process.env.TERSE_ADAPTIVE_RAW !== undefined) {
+    options.adaptiveRendering = JSON.parse(process.env.TERSE_ADAPTIVE_RAW);
+  }
+  const teardown = await bridge.setup(ctxFor(options));
+  const hook = registered.find((r) => r.name === "execute.after");
+  const event = { status: "completed", tool: "bash", result: process.env.TERSE_TEST_OUTPUT };
+  await hook.fn(event);
+  out.result_prefix = String(event.result).slice(0, 20);
+  if (typeof teardown === "function") await teardown();
+} else if (mode === "oversize_isolate") {
+  const teardown = await bridge.setup(ctxFor({
+    enabled: true, pythonCommand: process.env.TERSE_FAKE_PYTHON,
+    snapshotOriginal: true, timeoutMs: 15000, transport: "worker",
+  }));
+  const hook = registered.find((r) => r.name === "execute.after");
+  const big = "x".repeat(9 * 1024 * 1024);
+  const normal = process.env.TERSE_TEST_OUTPUT;
+  const order = process.env.TERSE_ORDER === "normal_first" ? [normal, big] : [big, normal];
+  const events = order.map((text) => ({ status: "completed", tool: "bash", result: text }));
+  await Promise.all(events.map((event) => hook.fn(event)));
+  out.results = events.map((event, index) =>
+    String(event.result) === order[index] ? "unchanged" : String(event.result).slice(0, 20));
+  if (typeof teardown === "function") await teardown();
+} else if (mode === "oversize_boundary") {
+  const fs = await import("node:fs");
+  const writesFile = process.env.TERSE_WRITES_FILE;
+  const teardown = await bridge.setup(ctxFor({
+    enabled: true, pythonCommand: process.env.TERSE_FAKE_PYTHON,
+    snapshotOriginal: true, timeoutMs: 15000, transport: "worker",
+  }));
+  const hook = registered.find((r) => r.name === "execute.after");
+  const written = () => {
+    if (!fs.existsSync(writesFile)) return [];
+    return fs.readFileSync(writesFile, "utf-8").trim().split("\\n").filter(Boolean).map(Number);
+  };
+  const send = async (text) => {
+    const event = { status: "completed", tool: "bash", result: text };
+    await hook.fn(event);
+    return event.result !== text;
+  };
+  // Warm the child and move the sequence into a stable two-digit ID range.
+  for (let i = 0; i < 10; i++) await send("small");
+  const max = 8 * 1024 * 1024;
+  let low = max - 2048;
+  let high = max;
+  const lowAccepted = await send("x".repeat(low));
+  const highAccepted = await send("x".repeat(high));
+  out.low_accepted = lowAccepted;
+  out.high_accepted = highAccepted;
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    if (await send("x".repeat(mid))) low = mid;
+    else high = mid;
+  }
+  const received = written();
+  out.max_frame = Math.max(...received);
+  out.boundary_low = low;
+  out.boundary_high = high;
+  const countBefore = written().length;
+  out.cap_minus_one = await send("x".repeat(low - 1));
+  out.cap = await send("x".repeat(low));
+  out.cap_plus_one = await send("x".repeat(high));
+  const frames = written();
+  out.frames_at_boundary = frames.slice(-2);
+  out.rejected_writes = frames.length - countBefore;
+  const beforeBig = written().length;
+  out.nine_mib = await send("x".repeat(9 * 1024 * 1024));
+  out.nine_mib_writes = written().length - beforeBig;
+  const beforeUnicode = written().length;
+  out.multibyte = await send("\u00e9".repeat(4 * 1024 * 1024));
+  out.multibyte_writes = written().length - beforeUnicode;
+  const beforeEscape = written().length;
+  out.escape_expansion = await send('"'.repeat(5 * 1024 * 1024));
+  out.escape_writes = written().length - beforeEscape;
+  const beforeCommand = written().length;
+  const event = {
+    status: "completed", tool: "bash", result: "tiny",
+    input: { command: "c".repeat(9 * 1024 * 1024) },
+  };
+  await hook.fn(event);
+  out.command_unchanged = event.result === "tiny";
+  out.command_writes = written().length - beforeCommand;
+  if (typeof teardown === "function") await teardown();
+} else if (mode === "oversize_first") {
+  const fs = await import("node:fs");
+  const teardown = await bridge.setup(ctxFor({
+    enabled: true, pythonCommand: process.env.TERSE_FAKE_PYTHON,
+    snapshotOriginal: true, timeoutMs: 15000, transport: "worker",
+  }));
+  const hook = registered.find((r) => r.name === "execute.after");
+  const big = "x".repeat(9 * 1024 * 1024);
+  const event = { status: "completed", tool: "bash", result: big };
+  const started = Date.now();
+  await hook.fn(event);
+  out.elapsed_ms = Date.now() - started;
+  out.unchanged = event.result === big;
+  out.starts = fs.existsSync(process.env.TERSE_STARTS_FILE)
+    ? fs.readFileSync(process.env.TERSE_STARTS_FILE, "utf-8")
+        .trim().split("\\n").filter(Boolean).length
+    : 0;
+  if (typeof teardown === "function") await teardown();
+} else if (mode === "oversize_concurrent") {
+  const fs = await import("node:fs");
+  const v1 = process.env.TERSE_PLUGIN === "v1";
+  const options = {
+    enabled: true, pythonCommand: process.env.TERSE_WRAPPER,
+    snapshotOriginal: true, timeoutMs: 15000, transport: "worker",
+  };
+  const hooks = v1 ? await bridge.server({ directory: ws }, options) : null;
+  const teardown = v1 ? undefined : await bridge.setup(ctxFor(options));
+  const hook = v1 ? null : registered.find((r) => r.name === "execute.after");
+  const call = async (text) => {
+    if (v1) {
+      const failed = text === process.env.TERSE_TEST_OUTPUT;
+      const output = { output: text, metadata: { exitCode: failed ? 1 : 0 } };
+      await hooks["tool.execute.after"]({ tool: "bash" }, output);
+      return output.output;
+    }
+    const event = { status: "completed", tool: "bash", result: text };
+    await hook.fn(event);
+    return event.result;
+  };
+  out.warm_prefix = String(await call(process.env.TERSE_TEST_OUTPUT)).slice(0, 20);
+  const big = "x".repeat(9 * 1024 * 1024);
+  const normal = process.env.TERSE_TEST_OUTPUT;
+  const order = process.env.TERSE_ORDER === "normal_first" ? [normal, big] : [big, normal];
+  const results = await Promise.all(order.map((text) => call(text)));
+  const normalResult = results[order.indexOf(normal)];
+  const bigResult = results[order.indexOf(big)];
+  out.normal_output = String(normalResult);
+  out.big_unchanged = bigResult === big;
+  const starts = () => fs.existsSync(process.env.TERSE_STARTS_FILE)
+    ? fs.readFileSync(process.env.TERSE_STARTS_FILE, "utf-8").trim().split("\\n").filter(Boolean)
+    : [];
+  out.starts = starts().length;
+  out.pid_alive = (() => {
+    const pid = Number(starts().at(-1));
+    if (!pid) return false;
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  })();
+  out.after_prefix = String(await call(process.env.TERSE_TEST_OUTPUT)).slice(0, 20);
+  out.starts_after = starts().length;
+  if (typeof teardown === "function") await teardown();
+} else if (mode === "matrix") {
+  const fs = await import("node:fs");
+  const v1 = process.env.TERSE_PLUGIN === "v1";
+  const transport = process.env.TERSE_TRANSPORT ?? "oneshot";
+  const options = {
+    enabled: true, pythonCommand: process.env.TERSE_WRAPPER,
+    snapshotOriginal: true, timeoutMs: 20000, transport,
+  };
+  if (process.env.TERSE_ADAPTIVE === "1") options.adaptiveRendering = true;
+  const hooks = v1 ? await bridge.server({ directory: ws }, options) : null;
+  const teardown = v1 ? undefined : await bridge.setup(ctxFor(options));
+  const hook = v1 ? null : registered.find((r) => r.name === "execute.after");
+  const call = async (text, failed) => {
+    if (v1) {
+      const output = { output: text, metadata: { exitCode: failed ? 1 : 0 } };
+      await hooks["tool.execute.after"]({ tool: "bash" }, output);
+      return output.output;
+    }
+    const event = { status: failed ? "error" : "completed", tool: "bash", result: text };
+    await hook.fn(event);
+    return event.result;
+  };
+  const starts = () => fs.existsSync(process.env.TERSE_STARTS_FILE)
+    ? fs.readFileSync(process.env.TERSE_STARTS_FILE, "utf-8")
+        .trim().split("\\n").filter(Boolean)
+    : [];
+  const refOf = (text) => (text.match(/blob:[0-9a-f]{64}/) || [null])[0];
+  const normal = String(await call(process.env.TERSE_TEST_OUTPUT, true));
+  out.normal_prefix = normal.slice(0, 20);
+  out.normal_ref = refOf(normal);
+  const numeric = String(await call(process.env.TERSE_NUMERIC, false));
+  out.numeric_unchanged = numeric === process.env.TERSE_NUMERIC;
+  out.numeric_literals = (process.env.TERSE_NUMERIC_LITERALS ?? "")
+    .split(",").filter(Boolean).every((lit) => numeric.includes('"n":' + lit));
+  out.numeric_ref = refOf(numeric);
+  const beforeOversized = starts().length;
+  const big = "x".repeat(9 * 1024 * 1024);
+  out.oversized_unchanged = String(await call(big, false)) === big;
+  out.oversized_starts = starts().length - beforeOversized;
+  const secret = "-----BEGIN RSA PRIVATE KEY-----\\n" + "A".repeat(900) + "\\n";
+  out.secret_unchanged = String(await call(secret, false)) === secret;
+  out.starts = starts().length;
+  out.teardown = typeof teardown === "function";
+  if (typeof teardown === "function") await teardown();
 } else if (mode === "wire_fixtures") {
   const fs = await import("node:fs/promises");
   const manifest = JSON.parse(
@@ -378,6 +575,108 @@ def write_fake_worker(tmp_path: Path) -> Path:
     return fake
 
 
+INSTRUMENTED_PYTHON = """\
+#!/usr/bin/env python3
+import json, os, sys
+
+def log(path, text):
+    if path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text)
+
+args = sys.argv[1:]
+worker = "worker" in args
+starts = os.environ.get("TERSE_STARTS_FILE")
+writes = os.environ.get("TERSE_WRITES_FILE")
+capture = os.environ.get("TERSE_CAPTURE_FILE")
+ref = "blob:" + "a" * 64
+
+if not worker:
+    raw = sys.stdin.buffer.read()
+    log(capture, raw.decode("utf-8", "replace") + "\\n")
+    sys.stdout.write(json.dumps({"action": "pass"}) + "\\n")
+    sys.exit(0)
+
+log(starts, str(os.getpid()) + "\\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+send({"v": 1, "type": "ready"})
+for line in sys.stdin.buffer:
+    frame = line.rstrip(b"\\n")
+    log(writes, str(len(frame)) + "\\n")
+    log(capture, frame.decode("utf-8", "replace") + "\\n")
+    if len(frame) > 8 * 1024 * 1024:
+        sys.exit(1)
+    try:
+        request = json.loads(frame)
+    except Exception:
+        continue
+    if request.get("type") == "shutdown":
+        send({"v": 1, "type": "bye", "id": request.get("id")})
+        break
+    if request.get("type") != "request":
+        continue
+    send({"v": 1, "type": "response", "id": request["id"], "action": "transform",
+          "output": "terse-filtered: tiny\\n[exact original retained: ref=" + ref + "]",
+          "recover_ref": ref})
+"""
+
+
+def write_instrumented_python(tmp_path: Path) -> Path:
+    fake = tmp_path / "instrumented-python"
+    fake.write_text(INSTRUMENTED_PYTHON)
+    fake.chmod(0o755)
+    return fake
+
+
+@pytest.mark.parametrize("transport", ["oneshot", "worker"])
+@pytest.mark.parametrize(
+    ("raw", "enabled"),
+    [(None, False), ("false", False), ("true", True), ('"true"', False), ('{"x":1}', False)],
+)
+def test_bridge_forwards_adaptive_renderer_option(
+    tmp_path, transport: str, raw: str | None, enabled: bool
+) -> None:
+    fake = write_instrumented_python(tmp_path)
+    capture = tmp_path / "capture.jsonl"
+    overrides = {
+        "TERSE_FAKE_PYTHON": str(fake),
+        "TERSE_CAPTURE_FILE": str(capture),
+        "TERSE_CAPTURE_TRANSPORT": transport,
+    }
+    if raw is not None:
+        overrides["TERSE_ADAPTIVE_RAW"] = raw
+    run_harness(tmp_path, "capture_request", env_overrides=overrides)
+    first = capture.read_text().splitlines()[0]
+    frame = json.loads(first)
+    payload = frame["payload"] if frame.get("type") == "request" else frame
+    assert (payload.get("adaptive") is True) is enabled
+
+
+def test_bridge_worker_oversized_frame_does_not_strand_queued_job(tmp_path) -> None:
+    fake = write_instrumented_python(tmp_path)
+    starts = tmp_path / "starts.txt"
+    writes = tmp_path / "writes.txt"
+    out = run_harness(
+        tmp_path,
+        "oversize_isolate",
+        env_overrides={
+            "TERSE_FAKE_PYTHON": str(fake),
+            "TERSE_STARTS_FILE": str(starts),
+            "TERSE_WRITES_FILE": str(writes),
+        },
+    )
+    # The normal job queued behind the oversized frame still transforms.
+    assert out["results"][1].startswith("terse-filtered:")
+    # The oversized frame is rejected locally: it never reaches the child.
+    written = [int(n) for n in writes.read_text().split()]
+    assert written and all(n <= 8 * 1024 * 1024 for n in written)
+    assert len(starts.read_text().split()) == 1
+
+
 def test_bridge_consumes_shared_wire_fixtures(tmp_path) -> None:
     fixtures = REPO / "tests" / "fixtures" / "worker_wire" / "wire_cases.json"
     out = run_harness(
@@ -529,3 +828,163 @@ def test_bridge_v1_worker_does_not_keep_host_alive(tmp_path) -> None:
     assert out["result_prefix"].startswith("terse-filtered:")
     # The worker's idle timeout is 60 s; a host kept alive by it would show it.
     assert elapsed < 30, elapsed
+
+
+def test_bridge_worker_frame_boundary_matches_python_cap(tmp_path) -> None:
+    fake = write_instrumented_python(tmp_path)
+    writes = tmp_path / "writes.txt"
+    out = run_harness(
+        tmp_path,
+        "oversize_boundary",
+        env_overrides={
+            "TERSE_FAKE_PYTHON": str(fake),
+            "TERSE_WRITES_FILE": str(writes),
+        },
+    )
+    assert out["low_accepted"] is True
+    assert out["high_accepted"] is False
+    # The accepted frame at the boundary is exactly the Python per-frame cap.
+    assert out["max_frame"] == 8 * 1024 * 1024
+    assert out["cap_minus_one"] is True
+    assert out["cap"] is True
+    assert out["cap_plus_one"] is False
+    assert out["frames_at_boundary"] == [8 * 1024 * 1024 - 1, 8 * 1024 * 1024]
+    assert out["rejected_writes"] == 2
+    # Oversized variants are rejected locally: no frame reaches the child.
+    for key in ("nine_mib", "multibyte", "escape_expansion"):
+        assert out[key] is False, key
+    assert out["nine_mib_writes"] == 0
+    assert out["multibyte_writes"] == 0
+    # Escaped quotes expand on the wire: only the exact serialized check sees it.
+    assert out["escape_writes"] == 0
+    assert out["command_unchanged"] is True
+    assert out["command_writes"] == 0
+
+
+def test_bridge_worker_oversized_first_call_starts_nothing(tmp_path) -> None:
+    fake = write_instrumented_python(tmp_path)
+    starts = tmp_path / "starts.txt"
+    out = run_harness(
+        tmp_path,
+        "oversize_first",
+        env_overrides={
+            "TERSE_FAKE_PYTHON": str(fake),
+            "TERSE_STARTS_FILE": str(starts),
+        },
+    )
+    assert out["unchanged"] is True
+    assert out["starts"] == 0
+    assert out["elapsed_ms"] < 2000
+
+
+def write_wrapper_python(tmp_path: Path) -> Path:
+    wrapper = tmp_path / "wrapper-python"
+    wrapper.write_text(
+        '#!/bin/sh\necho "$$" >> "$TERSE_STARTS_FILE"\nexec "$TERSE_REAL_PYTHON" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+@pytest.mark.parametrize("plugin", ["v1", "v2"])
+@pytest.mark.parametrize("order", ["oversize_first", "normal_first"])
+def test_bridge_real_worker_oversized_job_is_isolated(tmp_path, plugin: str, order: str) -> None:
+    import re
+
+    wrapper = write_wrapper_python(tmp_path)
+    starts = tmp_path / "starts.txt"
+    out = run_harness(
+        tmp_path,
+        "oversize_concurrent",
+        env_overrides={
+            "TERSE_WRAPPER": str(wrapper),
+            "TERSE_REAL_PYTHON": sys.executable,
+            "TERSE_STARTS_FILE": str(starts),
+            "TERSE_PLUGIN": plugin,
+            "TERSE_ORDER": order,
+        },
+    )
+    assert out["warm_prefix"].startswith("terse-filtered:")
+    assert out["big_unchanged"] is True
+    assert out["normal_output"].startswith("terse-filtered:")
+    ref = re.search(r"blob:[0-9a-f]{64}", out["normal_output"])
+    assert ref is not None
+    workspace = tmp_path / "ws"
+    recovered = TerseService(workspace).recover(ref.group(0))
+    assert recovered.status == "ok" and recovered.data == PYTEST_BIG.encode()
+    # The child was never retired: same PID alive, no restart for the next job.
+    assert out["starts"] == 1
+    assert out["pid_alive"] is True
+    assert out["after_prefix"].startswith("terse-filtered:")
+    assert out["starts_after"] == 1
+    assert_no_orphans(workspace)
+
+
+# -- M14: end-to-end matrix (V1/V2 x oneshot/worker x legacy/adaptive) --------
+
+MATRIX_LITERALS = (
+    "1e-400",
+    "1e400",
+    "1.234567890123456789",
+    "-0",
+    "-0.000",
+    "1.20E+003",
+    "9007199254740993",
+)
+
+
+def _numeric_context() -> str:
+    rows = [
+        '    {   "n":    '
+        + MATRIX_LITERALS[i % len(MATRIX_LITERALS)]
+        + ',     "line":    '
+        + str(i)
+        + "     }"
+        for i in range(160)
+    ]
+    return "[\n" + ",\n".join(rows) + "\n]"
+
+
+@pytest.mark.parametrize("plugin", ["v1", "v2"])
+@pytest.mark.parametrize("transport", ["oneshot", "worker"])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_bridge_end_to_end_matrix(tmp_path, plugin: str, transport: str, adaptive: bool) -> None:
+    wrapper = write_wrapper_python(tmp_path)
+    starts = tmp_path / "starts.txt"
+    numeric = _numeric_context()
+    out = run_harness(
+        tmp_path,
+        "matrix",
+        env_overrides={
+            "TERSE_WRAPPER": str(wrapper),
+            "TERSE_REAL_PYTHON": sys.executable,
+            "TERSE_STARTS_FILE": str(starts),
+            "TERSE_PLUGIN": plugin,
+            "TERSE_TRANSPORT": transport,
+            "TERSE_ADAPTIVE": "1" if adaptive else "0",
+            "TERSE_NUMERIC": numeric,
+            "TERSE_NUMERIC_LITERALS": ",".join(MATRIX_LITERALS),
+        },
+    )
+    assert out["normal_prefix"].startswith("terse-filtered:")
+    assert out["normal_ref"]
+    workspace = tmp_path / "ws"
+    service = TerseService(workspace)
+    recovered = service.recover(out["normal_ref"])
+    assert recovered.status == "ok" and recovered.data == PYTEST_BIG.encode()
+    if adaptive:
+        assert out["numeric_unchanged"] is False
+        assert out["numeric_literals"] is True
+        assert out["numeric_ref"]
+        numeric_recovered = service.recover(out["numeric_ref"])
+        assert numeric_recovered.status == "ok" and numeric_recovered.data == numeric.encode()
+    else:
+        assert out["numeric_unchanged"] is True
+    assert out["oversized_unchanged"] is True
+    # The oversized request never reaches a worker child; one-shot has no queue.
+    assert out["oversized_starts"] == (0 if transport == "worker" else 1)
+    assert out["secret_unchanged"] is True
+    assert out["starts"] == (1 if transport == "worker" else 4)
+    if plugin == "v2" and transport == "worker":
+        assert out["teardown"] is True
+        assert_no_orphans(workspace)

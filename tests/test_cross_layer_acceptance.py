@@ -53,6 +53,84 @@ def _app(tmp_path: Path, **overrides: Any) -> tuple[Any, list[dict[str, Any]]]:
     return RequestInterceptor(config, transport=httpx2.MockTransport(handler)).app(), captured
 
 
+_PROTOCOL_URLS = {
+    "chat_completions": ("https://upstream.test/v1/chat/completions", "/v1/chat/completions"),
+    "responses": ("https://upstream.test/v1/responses", "/v1/responses"),
+    "anthropic_messages": ("https://upstream.test/v1/messages", "/v1/messages"),
+}
+
+
+def _tool_request(protocol: str, output: str) -> dict[str, Any]:
+    if protocol == "chat_completions":
+        return {
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "go"},
+                _call("c1", "bash", {"command": "cat report.json"}),
+                _result("c1", output),
+            ],
+        }
+    if protocol == "responses":
+        return {
+            "model": "m",
+            "input": [
+                {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "bash",
+                    "arguments": json.dumps({"command": "cat report.json"}),
+                },
+                {"type": "function_call_output", "call_id": "c1", "output": output},
+            ],
+        }
+    return {
+        "model": "m",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "go"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "c1",
+                        "name": "bash",
+                        "input": {"command": "cat report.json"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "c1",
+                        "content": [{"type": "text", "text": output}],
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def _tool_content(protocol: str, payload: dict[str, Any]) -> str:
+    if protocol == "chat_completions":
+        return payload["messages"][2]["content"]
+    if protocol == "responses":
+        return payload["input"][1]["output"]
+    return payload["messages"][2]["content"][0]["content"][0]["text"]
+
+
+def _post_path(app: Any, path: str, payload: dict[str, Any]) -> None:
+    async def go() -> None:
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(path, json=payload)
+            assert response.status_code == 200
+
+    _run(go())
+
+
 def _post(app: Any, payload: dict[str, Any]) -> None:
     async def go() -> None:
         transport = httpx2.ASGITransport(app=app)
@@ -361,3 +439,129 @@ def test_telemetry_is_bounded_and_content_free(tmp_path: Path) -> None:
             "original_sha256",
             "original_bytes",
         }
+
+
+# 8. M10: exact JSON literals survive the intercepted provider payload.
+
+M10_LITERALS = (
+    "1e-400",
+    "1e400",
+    "1.234567890123456789",
+    "-0",
+    "-0.000",
+    "1.20E+003",
+    "9007199254740993",
+)
+
+
+def _literal_rows() -> str:
+    rows = [
+        '    {   "n":    '
+        + M10_LITERALS[i % len(M10_LITERALS)]
+        + ',     "line":    '
+        + str(i)
+        + "     }"
+        for i in range(160)
+    ]
+    return '{\n  "exit_code": 0,\n  "rows": [\n' + ",\n".join(rows) + "\n  ]\n}"
+
+
+@pytest.mark.parametrize("protocol", sorted(_PROTOCOL_URLS))
+def test_adaptive_keeps_exact_json_literals_through_interceptor(
+    tmp_path: Path, protocol: str
+) -> None:
+    import re
+
+    url, path = _PROTOCOL_URLS[protocol]
+    app, captured = _app(
+        tmp_path,
+        upstream_url=url,
+        optimize=True,
+        active_context=True,
+        recovery_surface="mcp",
+        adaptive_rendering=True,
+    )
+    source = _literal_rows()
+    _post_path(app, path, _tool_request(protocol, source))
+    assert len(captured) == 1
+    content = _tool_content(protocol, captured[0])
+    assert len(content.encode()) < len(source.encode())
+    for literal in M10_LITERALS:
+        assert f'"n":{literal}' in content
+    ref = re.search(r"blob:[0-9a-f]{64}", content)
+    assert ref is not None
+    recovered = TerseService(tmp_path).recover(ref.group(0))
+    assert recovered.status == "ok" and recovered.data == source.encode()
+
+
+# 9. M13: the adaptive opt-in reaches real producers and never regresses.
+
+
+def test_adaptive_rendering_opt_in_changes_only_json_reduction(tmp_path: Path) -> None:
+    source = _literal_rows()
+    payload = _tool_request("chat_completions", source)
+    off_app, off_captured = _app(
+        tmp_path, optimize=True, active_context=True, recovery_surface="mcp"
+    )
+    _post(off_app, payload)
+    on_app, on_captured = _app(
+        tmp_path,
+        optimize=True,
+        active_context=True,
+        recovery_surface="mcp",
+        adaptive_rendering=True,
+    )
+    _post(on_app, payload)
+    off_content = _tool_content("chat_completions", off_captured[0])
+    on_content = _tool_content("chat_completions", on_captured[0])
+    # Default off: the legacy path leaves unpadded JSON alone.
+    assert off_content == source
+    assert len(on_content.encode()) < len(source.encode())
+
+
+def test_grounding_pack_adaptive_never_regresses(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for i in range(12):
+        (ws / f"module_{i:02d}.py").write_text(
+            f"def allocate_{i}(size):\n    return size + {i}\n" + "# pad\n" * 20
+        )
+    service = TerseService(ws)
+    service.index()
+    legacy, legacy_meta = service.build_grounding_pack_with_meta(
+        "refactor module_03.py allocate_3", budget_tokens=1200
+    )
+    adaptive, adaptive_meta = service.build_grounding_pack_with_meta(
+        "refactor module_03.py allocate_3", budget_tokens=1200, adaptive=True
+    )
+    assert legacy is not None and adaptive is not None
+    assert len(adaptive.encode()) <= len(legacy.encode())
+    assert adaptive_meta == legacy_meta
+    assert "module_03.py" in adaptive
+
+
+def test_adaptive_reused_context_stays_exact(tmp_path: Path) -> None:
+    import re
+
+    source = _literal_rows()
+    payload = _tool_request("chat_completions", source)
+    app, captured = _app(
+        tmp_path,
+        optimize=True,
+        active_context=True,
+        recovery_surface="mcp",
+        adaptive_rendering=True,
+    )
+    _post(app, payload)
+    _post(app, payload)
+    service = TerseService(tmp_path)
+    refs = []
+    for request in captured:
+        content = _tool_content("chat_completions", request)
+        ref = re.search(r"blob:[0-9a-f]{64}", content)
+        assert ref is not None
+        refs.append(ref.group(0))
+        recovered = service.recover(ref.group(0))
+        assert recovered.status == "ok" and recovered.data == source.encode()
+    # The second turn reuses the committed reduction instead of reducing twice.
+    assert captured[1]["messages"][2]["content"] == captured[0]["messages"][2]["content"]

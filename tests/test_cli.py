@@ -46,6 +46,41 @@ def test_context_json_and_text_agree(tmp_path) -> None:
     assert "def allocate" in as_text.stdout
 
 
+def test_context_adaptive_text_is_smaller_and_json_unchanged(tmp_path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for i in range(40):
+        (ws / f"pkg_module_{i:02d}.py").write_text(
+            f"def shared_token_{i}():\n    return {i}\n" + "# shared_token pad\n" * 8
+        )
+    legacy = run_cli("context", "--workspace", str(ws), "--query", "shared_token")
+    adaptive = run_cli(
+        "context", "--workspace", str(ws), "--query", "shared_token", "--adaptive-rendering"
+    )
+    assert legacy.returncode == 0 and adaptive.returncode == 0
+    assert adaptive.stdout != legacy.stdout
+    assert len(adaptive.stdout.encode()) < len(legacy.stdout.encode())
+    assert "items (" in adaptive.stdout
+    refs = [
+        line.split(" ref=")[1].split()[0] for line in legacy.stdout.splitlines() if " ref=" in line
+    ]
+    assert refs
+    assert all(ref in adaptive.stdout for ref in refs)
+    assert "def shared_token_0" in adaptive.stdout
+    # JSON output is the structured surface: the flag never changes it.
+    json_legacy = run_cli("context", "--workspace", str(ws), "--query", "shared_token", "--json")
+    json_adaptive = run_cli(
+        "context",
+        "--workspace",
+        str(ws),
+        "--query",
+        "shared_token",
+        "--json",
+        "--adaptive-rendering",
+    )
+    assert json_legacy.stdout == json_adaptive.stdout
+
+
 def test_recover_text_and_json(tmp_path) -> None:
     ws = make_ws(tmp_path)
     status = json.loads(run_cli("status", "--workspace", str(ws), "--json").stdout or "{}")

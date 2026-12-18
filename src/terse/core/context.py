@@ -317,45 +317,119 @@ def render_text(bundle: ContextBundle, *, adaptive: bool = False) -> str:
     """Deterministic text rendering; stable prefix, sorted items.
 
     ``adaptive`` only changes the representation of homogeneous typed rows
-    (omitted references); the legacy text remains the default and the
-    fallback whenever the table cannot round-trip or does not save tokens.
+    (omitted references, file metadata); the legacy text remains the default
+    and the fallback whenever a table cannot round-trip or the complete
+    adaptive rendering does not save tokens.
     """
     header = (
         f"terse-context v1 workspace={bundle.workspace_id} generation={bundle.generation} "
         f"sufficiency={bundle.sufficiency.value} budget={bundle.budget_tokens} "
         f"used_estimate={bundle.used_estimate_tokens} estimate={bundle.estimate_kind}"
     )
-    lines = [header]
     ordered = sorted(
         bundle.items,
         key=lambda i: (i.relpath, i.span.start if i.span else 0, i.ref_id),
     )
-    for item in ordered:
-        lines.append(item.header_line())
-        lines.append(item.body.rstrip("\n"))
     omitted_legacy = [
         f"omitted: ref={omitted.ref_id} relpath={omitted.relpath} reason={omitted.reason}"
         for omitted in bundle.omitted
     ]
-    rendered_omitted = False
-    if adaptive and bundle.omitted:
-        from terse.core.rendering import render_table
+    legacy_lines = [header]
+    for item in ordered:
+        legacy_lines.append(item.header_line())
+        legacy_lines.append(item.body.rstrip("\n"))
+    legacy_lines.extend(omitted_legacy)
+    legacy_lines.extend(f"unknown: {unknown}" for unknown in bundle.unknown)
+    legacy_text = "\n".join(legacy_lines) + "\n"
+    if not adaptive:
+        return legacy_text
+    candidate = _adaptive_text(bundle, header, ordered, omitted_legacy)
+    if estimate_tokens(candidate) >= estimate_tokens(legacy_text):
+        return legacy_text
+    return candidate
 
-        header = "omitted rows (ref,relpath,reason):"
+
+_ITEM_COLUMNS = (
+    "ref",
+    "relpath",
+    "version",
+    "fidelity",
+    "line_start",
+    "line_end",
+    "byte_start",
+    "byte_end",
+    "encoding",
+    "provenance",
+)
+_BODY_MARKER_PREFIX = "--- body "
+
+
+def _item_metadata_row(item: BundleItem) -> tuple[object, ...]:
+    span = item.span
+    return (
+        item.ref_id,
+        item.relpath,
+        item.version_digest[:12],
+        item.fidelity.value,
+        span.line_start if span else None,
+        span.line_end if span else None,
+        span.start if span else None,
+        span.end if span else None,
+        item.encoding,
+        item.provenance,
+    )
+
+
+def _adaptive_text(
+    bundle: ContextBundle,
+    header: str,
+    ordered: Sequence[BundleItem],
+    omitted_legacy: Sequence[str],
+) -> str:
+    from terse.core.rendering import render_table
+
+    lines = [header]
+    item_decision = None
+    if ordered:
+        item_decision = render_table(
+            list(_ITEM_COLUMNS),
+            [_item_metadata_row(item) for item in ordered],
+            legacy_text="\n".join(item.header_line() for item in ordered),
+            overhead_text=f"items ({','.join(_ITEM_COLUMNS)}):\n",
+        )
+    if item_decision is not None and item_decision.mode == "adaptive":
+        lines.append(f"items ({','.join(_ITEM_COLUMNS)}):")
+        lines.append(item_decision.text)
+        for index, item in enumerate(ordered, start=1):
+            body = item.body.rstrip("\n")
+            if any(line.startswith(_BODY_MARKER_PREFIX) for line in body.splitlines()):
+                # The body/metadata association would be ambiguous.
+                item_decision = None
+                break
+            # The row index is the explicit ID attaching this body to its row.
+            lines.append(f"{_BODY_MARKER_PREFIX}{index} ---")
+            lines.append(body)
+    if item_decision is None or item_decision.mode != "adaptive":
+        lines = [header]
+        for item in ordered:
+            lines.append(item.header_line())
+            lines.append(item.body.rstrip("\n"))
+    rendered_omitted = False
+    if bundle.omitted:
+        omitted_header = "omitted rows (ref,relpath,reason):"
         decision = render_table(
             ["ref", "relpath", "reason"],
             [(o.ref_id, o.relpath, o.reason) for o in bundle.omitted],
             legacy_text="\n".join(omitted_legacy),
-            overhead_text=header + "\n",
+            overhead_text=omitted_header + "\n",
         )
         if decision.mode == "adaptive":
-            lines.append(header)
+            lines.append(omitted_header)
             lines.append(decision.text)
             rendered_omitted = True
     if not rendered_omitted:
         lines.extend(omitted_legacy)
-    for unknown in bundle.unknown:
-        lines.append(f"unknown: {unknown}")
+    lines.extend(f"unknown: {unknown}" for unknown in bundle.unknown)
     return "\n".join(lines) + "\n"
 
 
@@ -395,8 +469,14 @@ def _is_foldable_comment_or_blank(line: str) -> bool:
     return stripped.startswith(("#", "//", "/*", "*"))
 
 
-def render_grounding_text(bundle: ContextBundle) -> str:
-    """Compact, line-numbered context rendering for Turn-0 active grounding."""
+def render_grounding_text(bundle: ContextBundle, *, adaptive: bool = False) -> str:
+    """Compact, line-numbered context rendering for Turn-0 active grounding.
+
+    ``adaptive`` may table-ify the omitted-reference summary only when the
+    legacy preview shows every path (no truncation): the same evidence stays
+    visible and the legacy text wins whenever the complete assembly is not
+    smaller.
+    """
     lines: list[str] = []
     ordered = sorted(
         bundle.items,
@@ -459,9 +539,33 @@ def render_grounding_text(bundle: ContextBundle) -> str:
         bucket = by_reason.setdefault(omitted.reason, [])
         if omitted.relpath not in bucket:
             bucket.append(omitted.relpath)
+    omitted_legacy: list[str] = []
     for reason, paths in by_reason.items():
         preview = ", ".join(paths[:12])
         if len(paths) > 12:
             preview += f", ... (+{len(paths) - 12} more)"
-        lines.append(f"omitted ({reason}): {preview}")
-    return ("\n".join(lines) + "\n") if lines else ""
+        omitted_legacy.append(f"omitted ({reason}): {preview}")
+    legacy_text = "\n".join([*lines, *omitted_legacy]) + "\n" if lines or omitted_legacy else ""
+    if not adaptive:
+        return legacy_text
+    candidate_lines = list(lines)
+    rendered_omitted = False
+    if by_reason and all(len(paths) <= 12 for paths in by_reason.values()):
+        from terse.core.rendering import render_table
+
+        table_header = "omitted rows (reason,relpath):"
+        decision = render_table(
+            ["reason", "relpath"],
+            [(reason, path) for reason, paths in by_reason.items() for path in paths],
+            legacy_text="\n".join(omitted_legacy),
+            overhead_text=table_header + "\n",
+        )
+        if decision.mode == "adaptive":
+            candidate_lines.extend([table_header, decision.text])
+            rendered_omitted = True
+    if not rendered_omitted:
+        candidate_lines.extend(omitted_legacy)
+    candidate_text = "\n".join(candidate_lines) + "\n" if candidate_lines else ""
+    if not candidate_text or estimate_tokens(candidate_text) >= estimate_tokens(legacy_text):
+        return legacy_text
+    return candidate_text

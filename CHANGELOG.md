@@ -9,10 +9,13 @@ All notable changes to **Terse** are documented in this file.
 
 ### Added
 - **Persistent worker transport (OpenCode bridge, opt-in):** `transport: "worker"` keeps one `python -m terse worker --workspace ROOT` child per plugin instance, speaking NDJSON v1 over a private pipe with bounded framing, strict validation, one in-flight request, a bounded FIFO and a single deadline covering startup and queue wait. Default stays one-shot.
-- **Adaptive context rendering (opt-in `--adaptive-rendering`):** typed rendering decisions in the pure core (header-once CSV tables only when they round-trip, verbatim spans with provenance outside, compact JSON for structured data); legacy text is the default and the fallback.
+- **Adaptive context rendering (opt-in `--adaptive-rendering`):** typed rendering decisions in the pure core (header-once CSV tables only when they round-trip, verbatim spans with provenance outside, compact JSON for structured data); legacy text is the default and the fallback. `render_text` now also tables homogeneous file metadata (with explicit row-index body attachment) and the Turn-0 grounding summary when the complete adaptive assembly is smaller.
+- **Bridge renderer option (OpenCode, opt-in):** `adaptiveRendering: true` forwards the private `adaptive` field for V1/V2 and both transports. Only the literal boolean `true` enables it; transport selection never enables rendering.
 - **Shared wire fixtures** (`tests/fixtures/worker_wire/wire_cases.json`) consumed by both the Python protocol tests and the Bun bridge tests.
 
 ### Fixed
+- **Exact JSON literals are never reserialized:** the adaptive JSON path now removes only whitespace outside strings after strict validation with number tokens retained as text. `1e-400`, `1e400`, `1.234567890123456789`, `-0`, `-0.000`, `1.20E+003` and `9007199254740993` keep their exact spelling, as do key order, escapes, Unicode and string whitespace. Duplicate decoded keys, non-finite constants, invalid syntax, unpaired surrogates and excess nesting keep the original.
+- **Locally oversized worker requests are isolated:** the bridge measures the complete encoded envelope (ID, metadata and escapes, excluding the terminating LF) against the 8 MiB per-frame bound before queue admission. An oversized job never starts/touches the child, never fails the generation and never strands queued eligible work; it is never retried through one-shot.
 - **Deduplication identity is now conservative:** exact path strings (no destructive `strip`/`lstrip`), decoded semantic selectors (`offset`/`limit`/`start`/`end`/`ref`/`version`) as part of identity, full SHA-256 with byte-equality verification, and slice-aware supersession. Duplicate stubs are never anchored to other stubs or committed stubs, and a partial read can no longer supersede a disjoint slice.
 
 ### Changed

@@ -215,6 +215,43 @@ def test_opencode_bridge_from_built_wheel(tmp_path) -> None:
     assert not bridge.exists()
 
 
+def test_opencode_install_preserves_plugin_options_and_unrelated_config(tmp_path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    plugin_entry = {
+        "package": ".opencode/plugins/terse",
+        "options": {
+            "enabled": True,
+            "snapshotOriginal": True,
+            "transport": "worker",
+            "adaptiveRendering": True,
+        },
+    }
+    config = {
+        "$schema": "https://opencode.ai/config.json",
+        "plugins": [plugin_entry],
+        "theme": "user-theme",
+    }
+    target = ws / "opencode.json"
+    target.write_text(json.dumps(config, indent=2) + "\n")
+
+    assert install_harness(ws, "opencode", with_mcp=True).conflicts == []
+    after_install = read_json(target)
+    assert after_install["plugins"] == [plugin_entry]
+    assert after_install["theme"] == "user-theme"
+    assert after_install["mcp"]["terse"]["type"] == "local"
+
+    # Upgrade is idempotent and never rewrites the user's manual options.
+    install_harness(ws, "opencode", with_mcp=True)
+    assert read_json(target)["plugins"] == [plugin_entry]
+    assert list((ws / ".terse" / "backups").glob("*.bak"))
+
+    uninstall_harness(ws, "opencode")
+    assert read_json(target) == config
+    # Backups stay available for rollback after uninstall.
+    assert list((ws / ".terse" / "backups").glob("*.bak"))
+
+
 def test_installed_hook_uses_the_running_interpreter(tmp_path) -> None:
     import sys
 

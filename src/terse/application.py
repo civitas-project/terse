@@ -1885,7 +1885,7 @@ class TerseService:
         )
 
     def build_grounding_pack_with_meta(
-        self, user_text: str, *, budget_tokens: int = 1200
+        self, user_text: str, *, budget_tokens: int = 1200, adaptive: bool = False
     ) -> tuple[str | None, tuple[tuple[str, str], ...]]:
         """Build an authorized Turn-0 grounding pack and record verbatim L4 file hashes."""
         query = extract_grounding_query(user_text)
@@ -1940,7 +1940,7 @@ class TerseService:
                     diversify_siblings=True,
                     _index_report=index_report,
                 )
-                context_text = render_grounding_text(bundle)
+                context_text = render_grounding_text(bundle, adaptive=adaptive)
                 if "... [truncated]" not in context_text:
                     for item in bundle.items:
                         if item.span is None and item.fidelity is Fidelity.L4:

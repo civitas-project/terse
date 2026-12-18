@@ -105,7 +105,8 @@ uv run terse stats --workspace /path/to/your-project
 Both are off by default and can be rolled back independently:
 
 - **Persistent worker (OpenCode bridge):** set the `transport: "worker"` plugin option to keep one `terse worker` child per plugin instance instead of spawning per tool result. Remove the option or set `"oneshot"` to roll back.
-- **Adaptive rendering (proxy / context text):** pass `--adaptive-rendering` to `terse intercept` or `terse context` to let the pure core choose a table, verbatim span or compact JSON when (and only when) it is cheaper and exactly round-trips. Omit the flag to roll back; legacy rendering is always the fallback.
+- **Adaptive rendering (bridge / proxy / context text):** pass `adaptiveRendering: true` to the OpenCode bridge, or `--adaptive-rendering` to `terse intercept` / `terse context`, to let the pure core choose a table, verbatim span or compact JSON when (and only when) it is cheaper and exactly round-trips. Omit the option to roll back; legacy rendering is always the fallback. Only the literal boolean `true` enables the bridge option, and it never changes the selected transport.
+- **Bounded worker frames:** each private worker frame is at most 8 MiB of encoded UTF-8 JSON (queue aggregate: 16 MiB). Oversized tool results are rejected locally by the bridge before dispatch and stay unchanged; they are never retried through one-shot.
 
 ### 4. Uninstall Cleanly
 

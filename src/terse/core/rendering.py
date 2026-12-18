@@ -31,8 +31,12 @@ from terse.core.measurement import estimate_tokens
 
 
 def _estimate(text: str) -> int:
-    """Bytes/4 estimate over UTF-8 text (an estimate, never a claim)."""
-    return estimate_tokens(len(text.encode("utf-8")))
+    """Bytes/4 estimate over UTF-8 text (an estimate, never a claim).
+
+    ``surrogatepass`` keeps the estimate total for unpaired surrogates: such
+    text is never emitted, but it still reaches the safe fallback path.
+    """
+    return estimate_tokens(len(text.encode("utf-8", "surrogatepass")))
 
 
 MAX_TABLE_ROWS = 500
@@ -63,7 +67,7 @@ def _legacy(text: str, reason: str) -> RenderDecision:
 
 
 def _bounded(text: str) -> bool:
-    return len(text.encode("utf-8")) <= MAX_RENDER_BYTES
+    return len(text.encode("utf-8", "surrogatepass")) <= MAX_RENDER_BYTES
 
 
 # -- Deterministic CSV tables -------------------------------------------------
@@ -112,7 +116,7 @@ _NUMBER_LIKE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 
 def _valid_table_cell(present_type: str, nullable: bool, value: object) -> bool:
     if value is None:
-        return nullable
+        return nullable or present_type == "null"
     if present_type == "string":
         if not isinstance(value, str):
             return False
@@ -277,11 +281,140 @@ def render_structured(value: object, *, legacy_text: str) -> RenderDecision:
 
 
 def render_json_text(text: str) -> RenderDecision:
-    """Adaptive candidate for a tool result that is itself strict JSON."""
-    value = parse_json_strict(text)
-    if value is None or not isinstance(value, (Mapping, list)):
+    """Adaptive candidate for a tool result that is itself strict JSON.
+
+    Only JSON whitespace outside strings is removed: every other token keeps
+    its exact spelling (numeric exponents, negative zero, escapes, Unicode and
+    key order are never reserialized).
+    """
+    candidate = minify_json_text(text)
+    if candidate is None:
         return _legacy(text, "not_structured")
-    return render_structured(value, legacy_text=text)
+    tokens = _estimate(candidate)
+    if tokens >= _estimate(text):
+        return _legacy(text, "no_gain")
+    return RenderDecision(
+        mode="adaptive",
+        kind="json",
+        text=candidate,
+        reason="compact_json",
+        estimated_tokens=tokens,
+    )
+
+
+# -- Exact JSON minification ---------------------------------------------------
+
+
+class _JsonNumber:
+    """A number literal retained as text for validation only; never converted."""
+
+    __slots__ = ("literal",)
+
+    def __init__(self, literal: str) -> None:
+        self.literal = literal
+
+
+def _json_number(literal: str) -> _JsonNumber:
+    return _JsonNumber(literal)
+
+
+def _unicode_ok(value: object) -> bool:
+    """Every decoded string must be encodable UTF-8 (no unpaired surrogates)."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            return False
+        return True
+    if isinstance(value, Mapping):
+        return all(_unicode_ok(key) and _unicode_ok(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return all(_unicode_ok(item) for item in value)
+    return True
+
+
+def _nesting_within(text: str) -> bool:
+    """Cheap linear depth bound before the recursive decoder sees the input."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > MAX_JSON_NESTING:
+                return False
+        elif ch in "]}":
+            depth -= 1
+    return True
+
+
+def _parse_json_exact(text: str) -> object | None:
+    """Validate strict JSON keeping number tokens as text (no float conversion)."""
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=_pairs_hook,
+            parse_constant=_reject_constant,
+            parse_int=_json_number,
+            parse_float=_json_number,
+        )
+    except (json.JSONDecodeError, UnicodeDecodeError, _DuplicateKey, _NonFinite):
+        return None
+    if not _depth_ok(value) or not _unicode_ok(value):
+        return None
+    return value  # type: ignore[no-any-return]  # json.loads is typed Any
+
+
+_JSON_WHITESPACE = frozenset(" \t\n\r")
+
+
+def minify_json_text(text: str) -> str | None:
+    """Remove JSON whitespace outside strings, or None when unsafe.
+
+    Validation runs before the scan: strict syntax, duplicate decoded keys,
+    non-JSON constants, unpaired surrogates and excess nesting all fall back
+    to the original text. The scan itself is bounded and linear with explicit
+    string/escape state, so a candidate that is not smaller is discarded.
+    """
+    if not _bounded(text) or not _nesting_within(text):
+        return None
+    value = _parse_json_exact(text)
+    if value is None or not isinstance(value, (Mapping, list)):
+        return None
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+            out.append(ch)
+        elif ch in _JSON_WHITESPACE:
+            continue
+        else:
+            out.append(ch)
+    candidate = "".join(out)
+    if len(candidate.encode("utf-8", "surrogatepass")) >= len(
+        text.encode("utf-8", "surrogatepass")
+    ):
+        return None
+    return candidate
 
 
 # -- Logs and unknown input ----------------------------------------------------
