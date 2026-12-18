@@ -3301,22 +3301,25 @@ def _expected_arm_configs(pilot: PilotConfig | None) -> tuple[str, str]:
     return ("baseline", "terse-plugin")
 
 
-def install_terse_arm(workdir: Path) -> None:
+def install_terse_arm(workdir: Path, *, adaptive: bool = False) -> None:
     from terse.installer import install_harness
 
     result = install_harness(workdir, "opencode")
     if result.conflicts:
         raise RuntimeError(f"Terse install conflicts: {result.conflicts}")
+    options: dict[str, Any] = {
+        "enabled": True,
+        "pythonCommand": sys.executable,
+        "snapshotOriginal": True,
+        "timeoutMs": 15000,
+    }
+    if adaptive:
+        options["adaptiveRendering"] = True
     config = {
         "plugins": [
             {
                 "package": "./.opencode/plugins/terse",
-                "options": {
-                    "enabled": True,
-                    "pythonCommand": sys.executable,
-                    "snapshotOriginal": True,
-                    "timeoutMs": 15000,
-                },
+                "options": options,
             }
         ]
     }

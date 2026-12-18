@@ -1,8 +1,10 @@
-"""M15: the benchmark qualification gate rejects every bad result class."""
+"""M20: qualification enforces request-level evidence, not aggregates alone."""
 
 from __future__ import annotations
 
+import copy
 import importlib.util
+import math
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +13,7 @@ REPO = Path(__file__).resolve().parent.parent
 
 def _load_benchmark() -> Any:
     spec = importlib.util.spec_from_file_location(
-        "worker_paired_bench", REPO / "benchmarks" / "worker_paired.py"
+        "worker_paired_gate", REPO / "benchmarks" / "worker_paired.py"
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -22,84 +24,283 @@ def _load_benchmark() -> Any:
 BENCH = _load_benchmark()
 
 
-def _summary(**overrides: Any) -> dict[str, Any]:
+def _summary(
+    *,
+    requests: int = 5,
+    transformed: int | None = None,
+    p50: float = 10.0,
+    p95: float = 20.0,
+    fallback: float = 0.0,
+    **overrides: Any,
+) -> dict[str, Any]:
+    transformed = requests if transformed is None else transformed
     base: dict[str, Any] = {
-        "requests": 5,
-        "p50_ms": 10.0,
-        "p95_ms": 20.0,
-        "transformed": 5,
-        "fallback_rate": 0.0,
+        "requests": requests,
+        "unique_keys": requests,
+        "p50_ms": p50,
+        "p95_ms": p95,
+        "fallback_rate": fallback,
+        "transformed": transformed,
+        "recovery_checked": transformed,
+        "recovery_verified": transformed,
         "recovery_failed": [],
-        "recovery_verified": 5,
-        "unexpected_fallback": False,
+        "visible_meaning_failed": [],
+        "unexpected_fallbacks": [],
+        "unexpected_transforms": [],
+        "missing_originals": [],
+        "duplicate_keys": [],
+        "outcomes": {"success": requests, "error": 0},
+        "transforms_expected": transformed,
+        "transforms_verified": transformed,
+        "probes": 0,
+        "probes_ok": 0,
     }
     base.update(overrides)
     return base
 
 
 def _report() -> dict[str, Any]:
+    pairs = 30
+    workloads: dict[str, Any] = {}
+    for name in BENCH.REQUIRED_WORKLOADS:
+        per_run = ({"near_limit": 3, "large_unicode": 10}.get(name, 20) - 1) * pairs
+        burst = 7 if name == "near_limit" else 32
+        workloads[name] = {
+            "sequential": {
+                "oneshot": _summary(requests=per_run, p50=12.0, p95=20.0),
+                "worker": _summary(requests=per_run, p50=10.0, p95=20.0),
+            },
+            "burst": {
+                "oneshot": _summary(requests=burst),
+                "worker": _summary(requests=burst),
+            },
+        }
+    renderer_paired = {
+        name: {
+            "legacy": {
+                "exact_recovery": True,
+                "visible_meaning_ok": True,
+                "model_visible_bytes": 100,
+                "action": "pass",
+            },
+            "adaptive": {
+                "exact_recovery": True,
+                "visible_meaning_ok": True,
+                "model_visible_bytes": 90,
+                "action": "pass",
+            },
+            "regression": False,
+        }
+        for name in BENCH.REQUIRED_RENDERER_WORKLOADS
+    }
+    renderer_matrix = {
+        name: {arm: _summary() for arm in BENCH.REQUIRED_RENDERER_ARMS}
+        for name in BENCH.REQUIRED_RENDERER_WORKLOADS
+    }
+    mixed = {
+        scenario: _summary(
+            requests=5,
+            probes=1,
+            probes_ok=1,
+            oversized_unchanged=True,
+            worker_restarts=0,
+        )
+        for scenario in BENCH.REQUIRED_MIXED_SCENARIOS
+    }
+    sustained = _summary(requests=200, p50=16.0, p95=25.0)
+    sustained.update({"process_starts": 1, "rss_growth_kb": 100, "peak_rss_kb": 50_000})
     return {
-        "workloads": {
-            "w": {
-                "sequential": {
-                    "oneshot": _summary(p50_ms=12.0),
-                    "worker": _summary(p50_ms=10.0),
-                },
-                "burst": {"oneshot": _summary(), "worker": _summary()},
-            }
+        "schema_version": BENCH.QUALIFICATION_SCHEMA_VERSION,
+        "evidence_kind": "measured",
+        "pairs": pairs,
+        "workloads": workloads,
+        "renderer_paired": renderer_paired,
+        "renderer_matrix": renderer_matrix,
+        "mixed_burst": mixed,
+        "sustained_run": sustained,
+        "context_tables": {
+            "all_refs_visible": True,
+            "all_bodies_visible": True,
+            "legacy_bytes": 1000,
+            "adaptive_bytes": 900,
         },
-        "renderer_matrix": {"nested_data": {"worker:adaptive": _summary()}},
-        "mixed_burst": {"worker": {"oversized_passed_through": True, "recovery_failed": []}},
-        "sustained_run": {"process_starts": 1, "rss_growth_kb": 100},
     }
 
 
-def test_clean_report_qualifies() -> None:
-    assert BENCH.qualification_reasons(_report()) == []
+def _qualification(report: dict[str, Any]) -> dict[str, Any]:
+    return BENCH.qualification(report)
+
+
+def _reasons(report: dict[str, Any]) -> list[str]:
+    return _qualification(report)["reasons"]
+
+
+def _all_status(report: dict[str, Any]) -> dict[str, str]:
+    return {
+        name: entry["status"] for name, entry in _qualification(report)["configurations"].items()
+    }
+
+
+def test_clean_measured_report_qualifies_every_configuration() -> None:
+    assert _all_status(_report()) == {
+        "worker_legacy": "qualified",
+        "adaptive_oneshot": "qualified",
+        "adaptive_worker": "qualified",
+        "combined": "qualified",
+    }
+    assert _reasons(_report()) == []
+
+
+def test_old_report_without_request_evidence_is_incomplete() -> None:
+    report = _report()
+    del report["schema_version"]
+    status = _all_status(report)
+    assert set(status.values()) == {"insufficient evidence"}
+    assert any("cannot be promoted retroactively" in r for r in _reasons(report))
+
+
+def test_synthetic_only_evidence_is_incomplete() -> None:
+    report = _report()
+    report["evidence_kind"] = "synthetic"
+    assert any("synthetic-only" in r for r in _reasons(report))
 
 
 def test_quick_run_never_qualifies() -> None:
-    assert "quick run cannot qualify a default" in BENCH.qualification_reasons(
-        _report(), quick=True
-    )
+    assert any("quick run" in r for r in BENCH.qualification_reasons(_report(), quick=True))
 
 
-def test_failed_recovery_blocks_qualification() -> None:
+def test_missing_required_workload_is_incomplete() -> None:
     report = _report()
-    report["workloads"]["w"]["sequential"]["worker"]["recovery_failed"] = ["blob:" + "0" * 64]
-    assert any("recovery mismatch" in r for r in BENCH.qualification_reasons(report))
+    del report["workloads"]["near_limit"]
+    assert any("missing required workload near_limit" in r for r in _reasons(report))
 
 
-def test_unexpected_fallback_blocks_qualification() -> None:
+def test_malformed_metric_is_incomplete() -> None:
     report = _report()
-    report["workloads"]["w"]["sequential"]["oneshot"]["unexpected_fallback"] = True
-    assert any("unexpected fallback" in r for r in BENCH.qualification_reasons(report))
+    report["workloads"]["nested_data"]["sequential"]["worker"]["p50_ms"] = math.nan
+    assert any("malformed p50_ms" in r for r in _reasons(report))
 
 
-def test_lost_adaptive_neighbor_blocks_qualification() -> None:
+def test_duplicate_request_ids_block() -> None:
     report = _report()
-    report["renderer_matrix"]["nested_data"]["worker:adaptive"]["transformed"] = 0
-    assert any("lost every eligible result" in r for r in BENCH.qualification_reasons(report))
+    report["workloads"]["nested_data"]["sequential"]["worker"]["unique_keys"] = 599
+    assert any("duplicate or absent request IDs" in r for r in _reasons(report))
 
 
-def test_mixed_burst_loss_blocks_qualification() -> None:
+def test_recovery_mismatch_blocks() -> None:
     report = _report()
-    report["mixed_burst"]["worker"]["oversized_passed_through"] = False
-    assert any("mixed burst" in r for r in BENCH.qualification_reasons(report))
+    report["workloads"]["nested_data"]["sequential"]["worker"]["recovery_failed"] = ["x:#0"]
+    assert any("recovery mismatch" in r for r in _reasons(report))
 
 
-def test_worker_restart_and_rss_growth_block_qualification() -> None:
+def test_changed_visible_meaning_blocks() -> None:
     report = _report()
-    report["sustained_run"] = {"process_starts": 3, "rss_growth_kb": 40_000}
-    reasons = BENCH.qualification_reasons(report)
+    report["workloads"]["nested_data"]["sequential"]["worker"]["visible_meaning_failed"] = [
+        "x:#0:mismatch"
+    ]
+    assert any("changed visible meaning" in r for r in _reasons(report))
+
+
+def test_four_of_five_eligible_burst_calls_block() -> None:
+    report = _report()
+    burst = report["workloads"]["verbose_test_failure"]["burst"]["worker"]
+    burst["transformed"] = 4
+    burst["recovery_checked"] = 4
+    burst["recovery_verified"] = 4
+    burst["transforms_expected"] = 5
+    burst["transforms_verified"] = 4
+    assert any("expected transform did not succeed" in r for r in _reasons(report))
+
+
+def test_p95_boundary_is_inclusive_then_blocks() -> None:
+    at_limit = _report()
+    at_limit["workloads"]["nested_data"]["sequential"]["worker"]["p95_ms"] = 25.0
+    assert _reasons(at_limit) == []
+    over_limit = copy.deepcopy(at_limit)
+    over_limit["workloads"]["nested_data"]["sequential"]["worker"]["p95_ms"] = 25.0001
+    assert any("warm p95 above 1.25x" in r for r in _reasons(over_limit))
+
+
+def test_fallback_boundary_is_inclusive_then_blocks() -> None:
+    at_limit = _report()
+    at_limit["workloads"]["nested_data"]["sequential"]["oneshot"]["fallback_rate"] = 0.1
+    at_limit["workloads"]["nested_data"]["sequential"]["worker"]["fallback_rate"] = 0.15
+    assert _reasons(at_limit) == []
+    over_limit = copy.deepcopy(at_limit)
+    over_limit["workloads"]["nested_data"]["sequential"]["worker"]["fallback_rate"] = 0.1501
+    assert any("fallback rate increase" in r for r in _reasons(over_limit))
+
+
+def test_sustained_run_boundaries() -> None:
+    at_limit = _report()
+    at_limit["sustained_run"].update({"process_starts": 2, "rss_growth_kb": 30_000})
+    assert _reasons(at_limit) == []
+    over_limit = copy.deepcopy(at_limit)
+    over_limit["sustained_run"].update({"process_starts": 3, "rss_growth_kb": 30_001})
+    reasons = _reasons(over_limit)
     assert any("process starts" in r for r in reasons)
     assert any("RSS grew" in r for r in reasons)
 
 
-def test_p95_regression_and_fallback_increase_block_qualification() -> None:
+def test_no_warm_latency_improvement_blocks() -> None:
     report = _report()
-    report["workloads"]["w"]["sequential"]["worker"]["p95_ms"] = 30.0
-    report["workloads"]["w"]["sequential"]["worker"]["fallback_rate"] = 0.5
-    reasons = BENCH.qualification_reasons(report)
-    assert any("p95 regression" in r for r in reasons)
-    assert any("fallback rate higher" in r for r in reasons)
+    for entry in report["workloads"].values():
+        entry["sequential"]["worker"]["p50_ms"] = entry["sequential"]["oneshot"]["p50_ms"]
+    assert any("no warm p50 latency improvement" in r for r in _reasons(report))
+
+
+def test_renderer_exact_recovery_failure_blocks() -> None:
+    report = _report()
+    report["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
+    assert any("exact recovery failed" in r for r in _reasons(report))
+
+
+def test_renderer_growth_blocks_and_flags_regression() -> None:
+    report = _report()
+    report["renderer_paired"]["nested_data"]["adaptive"]["model_visible_bytes"] = 120
+    report["renderer_paired"]["nested_data"]["regression"] = True
+    reasons = _reasons(report)
+    assert any("adaptive grew model-visible bytes" in r for r in reasons)
+    assert any("regression flag is not false" in r for r in reasons)
+
+
+def test_renderer_regression_does_not_disqualify_proven_legacy_path() -> None:
+    report = _report()
+    report["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
+    status = _all_status(report)
+    assert status["worker_legacy"] == "qualified"
+    assert status["adaptive_oneshot"] == "unqualified"
+    assert status["combined"] == "unqualified"
+
+
+def test_adaptive_matrix_losing_results_blocks() -> None:
+    report = _report()
+    report["renderer_matrix"]["precision_json"]["worker:adaptive"]["transformed"] = 0
+    report["renderer_matrix"]["precision_json"]["worker:adaptive"]["transforms_expected"] = 5
+    report["renderer_matrix"]["precision_json"]["worker:adaptive"]["transforms_verified"] = 0
+    reasons = _reasons(report)
+    assert any("lost every eligible result" in r for r in reasons)
+
+
+def test_context_tables_missing_bodies_or_refs_block() -> None:
+    report = _report()
+    report["context_tables"]["all_bodies_visible"] = False
+    assert any("bodies missing" in r for r in _reasons(report))
+    report = _report()
+    report["context_tables"]["all_refs_visible"] = False
+    assert any("references missing" in r for r in _reasons(report))
+
+
+def test_mixed_burst_probe_and_worker_restart_block() -> None:
+    report = _report()
+    report["mixed_burst"]["worker:big-first"]["probes_ok"] = 0
+    report["mixed_burst"]["worker:big-first"]["worker_restarts"] = 1
+    reasons = _reasons(report)
+    assert any("probe after the burst" in r for r in reasons)
+    assert any("worker restarted" in r for r in reasons)
+
+
+def test_oversized_payload_changed_blocks() -> None:
+    report = _report()
+    report["mixed_burst"]["oneshot:big-last"]["oversized_unchanged"] = False
+    assert any("oversized payload was not left unchanged" in r for r in _reasons(report))

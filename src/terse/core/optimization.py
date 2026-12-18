@@ -108,6 +108,34 @@ _SENSITIVE_PATTERNS = (
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{20,}"),
 )
 
+
+def _sensitive_maybe(text: str, lower: str) -> list[bool]:
+    """Cheap necessary conditions before each regex scan.
+
+    Each prefilter is implied by its pattern, so the verdict is unchanged;
+    it only avoids running expensive case-insensitive scans over large,
+    ordinary payloads.
+    """
+    return [
+        "PRIVATE KEY" in text,
+        "AKIA" in text,
+        "_" in text and any(f"gh{kind}_" in text for kind in "pousr"),
+        "-" in text and any(f"xox{kind}-" in text for kind in "baprs"),
+        any(word in lower for word in ("password", "passwd", "api", "secret", "access")),
+        "bearer" in lower,
+    ]
+
+
+def looks_sensitive(text: str) -> bool:
+    lower = text.lower()
+    possible = _sensitive_maybe(text, lower)
+    return any(
+        pattern.search(text)
+        for pattern, maybe in zip(_SENSITIVE_PATTERNS, possible, strict=True)
+        if maybe
+    )
+
+
 _PYTEST_SUMMARY = re.compile(
     r"(\d+) (failed|passed|errors?|warnings?|skipped|xfailed|xpassed|deselected)"
 )
@@ -121,10 +149,6 @@ _GIT_LONG_MARKERS = (
     "Changes not staged for commit",
     "Untracked files",
 )
-
-
-def looks_sensitive(text: str) -> bool:
-    return any(pattern.search(text) for pattern in _SENSITIVE_PATTERNS)
 
 
 def extract_query_terms(texts: Sequence[str], *, max_terms: int = 24) -> tuple[str, ...]:
@@ -260,6 +284,8 @@ def _pytest_filter(
     summary: re.Match[str] | None = None
     summary_line = ""
     for line in lines:
+        if "passed" not in line and "failed" not in line and "error" not in line:
+            continue
         found = _PYTEST_SUMMARY.findall(line)
         if found and ("passed" in line or "failed" in line or "error" in line):
             match = _PYTEST_SUMMARY.search(line)

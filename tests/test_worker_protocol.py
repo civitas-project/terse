@@ -105,6 +105,27 @@ def test_splitter_buffer_never_exceeds_bound() -> None:
     assert len(splitter.buffer) <= MAX_FRAME_BYTES + 1
 
 
+def test_splitter_resumes_scanning_instead_of_rescanning_the_prefix() -> None:
+    class CountingBuffer(bytearray):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scanned = 0
+
+        def find(self, sub: bytes, start: int = 0, end: int | None = None) -> int:
+            stop = len(self) if end is None else end
+            index = super().find(sub, start, stop)
+            self.scanned += (stop - start) if index < 0 else (index - start)
+            return index
+
+    splitter = FrameSplitter()
+    splitter.buffer = CountingBuffer()
+    for _ in range(200):
+        splitter.feed(b"x" * 1000)
+    total = 200 * 1000
+    # Each byte is examined once: linear, not a rescan of the whole prefix.
+    assert splitter.buffer.scanned <= 2 * total
+
+
 def test_parse_frame_rejects_extreme_nesting_without_recursion_error() -> None:
     line = b'{"v": 1, "pad": ' + b"[" * 5000 + b"]" * 5000 + b"}"
     with pytest.raises(ProtocolError) as excinfo:

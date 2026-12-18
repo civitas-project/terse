@@ -148,6 +148,10 @@ Exposes exactly two read-only query tools:
 | `TERSE_AGY_POST_TOOL=0` | Disable Antigravity `PostToolUse` replacement (observe-only) |
 | `TERSE_EVAL_RECORD_DECISIONS=1` | Save per-message optimization decisions in SQLite for benchmark audits |
 | `TERSE_EVAL_RUN_ID=<id>` | Correlate MCP `recover` telemetry to a benchmark run ID |
+| `TERSE_LIVE_EVAL=1` | Explicit authorization for a live (paid) evaluation; refused without it |
+| `TERSE_EVAL_MODEL=<model>` | Model used by a live evaluation |
+| `TERSE_EVAL_MAX_TOKENS=<n>` | Live spend limit (required together with the wall limit) |
+| `TERSE_EVAL_MAX_WALL_SECONDS=<n>` | Live wall-time limit (required together with the token limit) |
 
 ---
 

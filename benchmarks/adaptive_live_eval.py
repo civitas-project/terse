@@ -25,9 +25,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
 import random
+import shutil
 import statistics
+import subprocess
+import sys
+import tempfile
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,6 +42,7 @@ from typing import Any
 
 from terse.core.evaluation import (
     UsageEvent,
+    aggregate_attempts,
     normalize_event_total,
     tokens_per_accepted,
 )
@@ -64,13 +71,111 @@ class EvalConfig:
         }
 
 
+def bridge_options(config: EvalConfig, arm: str) -> dict[str, Any]:
+    """The exact OpenCode bridge options for one arm; only the renderer differs."""
+    return {
+        "enabled": True,
+        "snapshotOriginal": True,
+        "timeoutMs": 15_000,
+        "pythonCommand": sys.executable,
+        **config.arm_options(arm),
+    }
+
+
+# -- Token accounting --------------------------------------------------------
+
+
+def _local_tokenizer() -> tuple[Callable[[str], int] | None, str | None]:
+    """Use only an already-installed tokenizer; never download one.
+
+    No approved tokenizer is bundled with this repository, and both tiktoken
+    and transformers may fetch encoding files on first use, which this run
+    forbids. Exact counts are therefore unavailable unless a caller injects a
+    verified counter.
+    """
+    return None, None
+
+
+def token_accounting(
+    text: str,
+    *,
+    counter: Callable[[str], int] | None = None,
+    tokenizer: str | None = None,
+) -> dict[str, Any]:
+    """Separate bytes, the bytes/4 estimate and exact tokenizer counts.
+
+    ``approx_tokens`` is explicitly an estimate; it is never reported as a
+    measured token count. Provider usage is accounted elsewhere from
+    ``UsageEvent``.
+    """
+    raw = text.encode("utf-8")
+    report: dict[str, Any] = {
+        "utf8_bytes": len(raw),
+        "approx_tokens": (len(raw) + 3) // 4,
+        "approx_method": "bytes/4-estimate",
+        "exact_tokens": None,
+        "tokenizer": None,
+        "exact_provenance": "unavailable",
+    }
+    if counter is None:
+        counter, tokenizer = _local_tokenizer()
+    if counter is not None and tokenizer:
+        report["exact_tokens"] = counter(text)
+        report["tokenizer"] = tokenizer
+        report["exact_provenance"] = "measured"
+    return report
+
+
+@dataclass(frozen=True)
+class ArmRequest:
+    """One dispatched request: everything fixed except the arm's renderer option."""
+
+    task: Task
+    trial: int
+    arm: str
+    order: int
+    config: EvalConfig
+    options: dict[str, Any]
+    prompt: str
+
+
+Transport = Callable[[ArmRequest], tuple[str, UsageEvent]]
+
+
+EVALUATOR_VERSION = "2"
+RESPONSE_CONTRACT = "rows-v1"
+MAX_RESPONSE_CHARS = 2 * 1024 * 1024
+MAX_RESPONSE_DEPTH = 64
+
+
+@dataclass(frozen=True)
+class NumberToken:
+    """One JSON number literal kept as text, with its grammar category."""
+
+    lexeme: str
+    category: str  # "int" | "float"
+
+    def __post_init__(self) -> None:
+        if self.category not in ("int", "float"):
+            raise ValueError(f"unknown number category {self.category!r}")
+
+
+@dataclass(frozen=True)
+class ExpectedRecord:
+    """One required answer row: path and symbol in the same record."""
+
+    path: str
+    symbol: str
+    line: int | None = None
+    numbers: tuple[tuple[str, NumberToken], ...] = ()
+
+
 @dataclass(frozen=True)
 class Task:
     task_id: str
     prompt: str
-    numeric_literals: tuple[str, ...] = ()
-    expected_paths: tuple[str, ...] = ()
-    expected_symbols: tuple[str, ...] = ()
+    records: tuple[ExpectedRecord, ...] = ()
+    response_contract: str = RESPONSE_CONTRACT
 
 
 @dataclass(frozen=True)
@@ -92,53 +197,177 @@ def arm_order(seed: int, task_id: str, trial: int) -> tuple[str, str]:
 
 
 # -- Independent correctness oracles ----------------------------------------
+#
+# The oracle never imports the production minifier or renderer: it re-parses the
+# raw model text with a private decoder and compares typed number tokens.
 
 
-def _tagged_int(literal: str) -> str:
-    return f"int:{literal}"
+class ResponseError(ValueError):
+    """The model output does not satisfy the declared response contract."""
 
 
-def _tagged_float(literal: str) -> str:
-    return f"float:{literal}"
+def _number_int(lexeme: str) -> NumberToken:
+    return NumberToken(lexeme, "int")
 
 
-def _tagged_numbers(text: str) -> list[str]:
-    """Number lexemes as tagged strings; never a float conversion."""
-    decoder = json.JSONDecoder(parse_int=_tagged_int, parse_float=_tagged_float)
-    start = min((i for i in (text.find("["), text.find("{")) if i >= 0), default=-1)
-    if start < 0:
-        return []
-    try:
-        value, _end = decoder.raw_decode(text[start:])
-    except json.JSONDecodeError:
-        return []
-    found: list[str] = []
+def _number_float(lexeme: str) -> NumberToken:
+    return NumberToken(lexeme, "float")
 
-    def walk(node: object) -> None:
-        if isinstance(node, str) and node.split(":", 1)[0] in ("int", "float"):
-            found.append(node.split(":", 1)[1])
-        elif isinstance(node, dict):
-            for item in node.values():
-                walk(item)
+
+def _reject_constant(name: str) -> None:
+    raise ResponseError(f"non-finite constant {name}")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ResponseError(f"duplicate decoded key {key!r}")
+        result[key] = value
+    return result
+
+
+_DECODER = json.JSONDecoder(
+    parse_int=_number_int,
+    parse_float=_number_float,
+    parse_constant=_reject_constant,
+    object_pairs_hook=_no_duplicate_keys,
+)
+
+
+def _check_depth(value: object) -> None:
+    stack: list[tuple[object, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_RESPONSE_DEPTH:
+            raise ResponseError("response nested too deeply")
+        if isinstance(node, dict):
+            stack.extend((item, depth + 1) for item in node.values())
         elif isinstance(node, list):
-            for item in node:
-                walk(item)
+            stack.extend((item, depth + 1) for item in node)
 
-    walk(value)
-    return found
+
+def parse_response(text: str) -> dict[str, object]:
+    """Validate exactly one complete ``rows-v1`` response.
+
+    The whole output must be one JSON object with exactly one key, ``rows``.
+    Fenced or partially valid output is rejected: there is no second guess.
+    """
+    if len(text) > MAX_RESPONSE_CHARS:
+        raise ResponseError("response too large")
+    stripped = text.strip()
+    if not stripped:
+        raise ResponseError("empty response")
+    if "```" in stripped:
+        raise ResponseError("ambiguous fencing")
+    try:
+        value, end = _DECODER.raw_decode(stripped)
+    except (json.JSONDecodeError, ResponseError, RecursionError) as exc:
+        raise ResponseError(f"malformed JSON: {exc}") from exc
+    if stripped[end:].strip():
+        raise ResponseError("trailing content after the response object")
+    _check_depth(value)
+    if not isinstance(value, dict) or set(value) != {"rows"}:
+        raise ResponseError("response must be an object with exactly one key: rows")
+    rows = value["rows"]
+    if not isinstance(rows, list):
+        raise ResponseError("rows must be a list")
+    return value
+
+
+def _row_matches(
+    row: object,
+    expected: ExpectedRecord,
+    *,
+    require_path: bool = True,
+    require_symbol: bool = True,
+    require_line: bool = True,
+    require_numbers: bool = True,
+    exact_keys: bool = True,
+) -> bool:
+    if not isinstance(row, dict):
+        return False
+    allowed = set()
+    if require_path:
+        allowed.add("path")
+    if require_symbol:
+        allowed.add("symbol")
+    if require_line and expected.line is not None:
+        allowed.add("line")
+    if require_numbers:
+        allowed.update(field for field, _token in expected.numbers)
+    if exact_keys and set(row) != allowed:
+        return False
+    if require_path and row.get("path") != expected.path:
+        return False
+    if require_symbol and row.get("symbol") != expected.symbol:
+        return False
+    if require_line and expected.line is not None:
+        line = row.get("line")
+        if isinstance(line, NumberToken):
+            if line.category != "int" or line.lexeme != str(expected.line):
+                return False
+        elif isinstance(line, bool) or not isinstance(line, int) or line != expected.line:
+            return False
+    if require_numbers:
+        for field, token in expected.numbers:
+            if row.get(field) != token:
+                return False
+    return True
+
+
+def _assign(rows: list[object], expected: tuple[ExpectedRecord, ...], **flags: bool) -> bool:
+    """One-to-one assignment; duplicates cannot satisfy two expectations."""
+    used = [False] * len(rows)
+
+    def place(index: int) -> bool:
+        if index == len(expected):
+            return True
+        for position, row in enumerate(rows):
+            if used[position] or not _row_matches(row, expected[index], **flags):
+                continue
+            used[position] = True
+            if place(index + 1):
+                return True
+            used[position] = False
+        return False
+
+    return place(0)
 
 
 def check_task(task: Task, output: str) -> tuple[bool, dict[str, bool]]:
-    """Independent checks: exact numeric lexemes and symbol/path attribution."""
-    seen = _tagged_numbers(output)
-    numeric_ok = all(seen.count(literal) >= 1 for literal in task.numeric_literals)
-    paths_ok = all(path in output for path in task.expected_paths)
-    symbols_ok = all(symbol in output for symbol in task.expected_symbols)
-    return numeric_ok and paths_ok and symbols_ok, {
-        "numeric": numeric_ok,
-        "paths": paths_ok,
-        "symbols": symbols_ok,
+    """Independent checks against the task's explicit response contract."""
+    if task.response_contract != RESPONSE_CONTRACT:
+        return False, {"contract": False}
+    try:
+        response = parse_response(output)
+    except ResponseError:
+        return False, {"contract": False}
+    rows = response["rows"]
+    assert isinstance(rows, list)
+    expected = task.records
+    checks = {
+        "contract": True,
+        "count": len(expected) > 0 and len(rows) == len(expected),
+        "records": _assign(rows, expected),
+        "paths": all(
+            any(isinstance(row, dict) and row.get("path") == record.path for row in rows)
+            for record in expected
+        ),
+        "symbols": all(
+            any(isinstance(row, dict) and row.get("symbol") == record.symbol for row in rows)
+            for record in expected
+        ),
+        "numeric": _assign(
+            rows,
+            expected,
+            require_path=False,
+            require_symbol=False,
+            require_line=False,
+            exact_keys=False,
+        ),
     }
+    return all(checks.values()), checks
 
 
 # -- Accounting -------------------------------------------------------------
@@ -148,26 +377,50 @@ def _event_total(event: UsageEvent) -> int | None:
     return normalize_event_total(event)
 
 
+def _dedupe_usage(events: list[UsageEvent]) -> tuple[list[UsageEvent], int]:
+    """Every billed attempt exactly once: key (provider, request, attempt)."""
+    best: dict[tuple[str, str, str], UsageEvent] = {}
+    duplicates = 0
+    for event in events:
+        key = (event.provider, event.request_id, event.attempt_id)
+        previous = best.get(key)
+        if previous is None:
+            best[key] = event
+            continue
+        duplicates += 1
+        if (normalize_event_total(event) or 0) > (normalize_event_total(previous) or 0):
+            best[key] = event
+    return list(best.values()), duplicates
+
+
 def summarize(attempts: list[Attempt]) -> dict[str, Any]:
     """Per-arm accounting. Failures stay in the token total and denominator."""
     completed = [a for a in attempts if a.usage.outcome == "success"]
     accepted = [a for a in completed if a.correct]
-    totals = [_event_total(a.usage) for a in attempts]
+    deduped, duplicates = _dedupe_usage([a.usage for a in attempts])
+    totals = [normalize_event_total(event) for event in deduped]
     known = [total for total in totals if total is not None]
-    total = sum(known)
+    aggregation = aggregate_attempts([a.usage for a in attempts])
     return {
         "attempts": len(attempts),
         "completed": len(completed),
         "failed": len(attempts) - len(completed),
         "accepted": len(accepted),
+        "accepted_attempted": round(len(accepted) / len(attempts), 4) if attempts else None,
+        "accepted_completed": round(len(accepted) / len(completed), 4) if completed else None,
         "correctness": round(len(accepted) / len(completed), 4) if completed else None,
-        "provider_input_tokens": sum(a.usage.input_tokens for a in attempts),
-        "cached_input_tokens": sum(a.usage.cached_input_tokens for a in attempts),
-        "output_tokens": sum(a.usage.output_tokens for a in attempts),
-        "total_tokens": total,
+        "usage_events": len(deduped),
+        "duplicate_usage_events_removed": duplicates,
+        "usage_coverage": round(aggregation.coverage, 4),
+        "provider_input_tokens": sum(event.input_tokens for event in deduped),
+        "cached_input_tokens": sum(event.cached_input_tokens for event in deduped),
+        "output_tokens": sum(event.output_tokens for event in deduped),
+        "reasoning_tokens": sum(event.reasoning_tokens for event in deduped),
+        # Missing usage is None, never zero.
+        "total_tokens": sum(known) if known else None,
         "missing_usage": len(totals) - len(known),
         # Undefined, never zero, when no task was accepted.
-        "tokens_per_accepted": tokens_per_accepted(total, len(accepted)),
+        "tokens_per_accepted": tokens_per_accepted(sum(known), len(accepted)) if known else None,
     }
 
 
@@ -224,12 +477,26 @@ def build_report(config: EvalConfig, tasks: list[Task], attempts: list[Attempt])
         },
         "arms": {arm: summarize([a for a in attempts if a.arm == arm]) for arm in ARMS},
         "paired": paired_analysis(attempts, seed=config.seed),
+        "evaluator": {
+            "version": EVALUATOR_VERSION,
+            "response_contract": RESPONSE_CONTRACT,
+        },
         "tasks": [
             {
                 "task_id": task.task_id,
-                "numeric_literals": list(task.numeric_literals),
-                "expected_paths": list(task.expected_paths),
-                "expected_symbols": list(task.expected_symbols),
+                "response_contract": task.response_contract,
+                "records": [
+                    {
+                        "path": record.path,
+                        "symbol": record.symbol,
+                        "line": record.line,
+                        "numbers": {
+                            field: {"lexeme": token.lexeme, "category": token.category}
+                            for field, token in record.numbers
+                        },
+                    }
+                    for record in task.records
+                ],
             }
             for task in tasks
         ],
@@ -241,6 +508,27 @@ def build_report(config: EvalConfig, tasks: list[Task], attempts: list[Attempt])
 
 def live_authorized(env: dict[str, str]) -> bool:
     return env.get("TERSE_LIVE_EVAL") == "1" and bool(env.get("TERSE_EVAL_MODEL"))
+
+
+def live_limits(env: dict[str, str]) -> dict[str, int] | None:
+    """Configured spend limits; absent or non-positive values refuse live mode."""
+    try:
+        tokens = int(env.get("TERSE_EVAL_MAX_TOKENS", ""))
+        wall = int(env.get("TERSE_EVAL_MAX_WALL_SECONDS", ""))
+    except ValueError:
+        return None
+    if tokens <= 0 or wall <= 0:
+        return None
+    return {"max_total_tokens": tokens, "max_wall_seconds": wall}
+
+
+def live_ready(env: dict[str, str]) -> tuple[bool, str]:
+    """Authorization plus configured limits, checked before any subprocess."""
+    if not live_authorized(env):
+        return False, "set TERSE_LIVE_EVAL=1 and TERSE_EVAL_MODEL (explicit authorization)"
+    if live_limits(env) is None:
+        return False, "set positive TERSE_EVAL_MAX_TOKENS and TERSE_EVAL_MAX_WALL_SECONDS"
+    return True, ""
 
 
 def opencode_command(model: str, prompt: str) -> list[str]:
@@ -259,20 +547,162 @@ def opencode_command(model: str, prompt: str) -> list[str]:
     ]
 
 
-Completer = Callable[[Task, str, EvalConfig], tuple[str, UsageEvent]]
+def _eval_paired_module() -> Any:
+    path = Path(__file__).resolve().parent / "eval_paired.py"
+    spec = importlib.util.spec_from_file_location("adaptive_eval_paired", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-def run_pairs(
-    config: EvalConfig,
-    tasks: list[Task],
-    completer: Completer,
-) -> list[Attempt]:
-    """Run every task/trial in alternating arm order with one shared prompt."""
+def _sandbox_executor(
+    command: list[str],
+    *,
+    workspace: Path,
+    home: Path,
+    env_extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _eval_paired_module()._run_in_sandbox(
+        command, workspace=workspace, home=home, env_extra=env_extra
+    )
+
+
+def _prepare_live_workspace(root: Path, request: ArmRequest) -> Path:
+    """Copy the workspace, install Terse and write this arm's exact options."""
+    evaluator = _eval_paired_module()
+    work = Path(tempfile.mkdtemp(prefix=f"terse-adaptive-{request.arm}-"))
+    shutil.copytree(
+        root,
+        work,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns(
+            ".git", ".venv", "__pycache__", "dist", "node_modules", ".opencode", ".terse"
+        ),
+    )
+    evaluator.install_terse_arm(
+        work, adaptive=bool(request.options.get("adaptiveRendering") is True)
+    )
+    config_path = work / "opencode.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["plugins"][0]["options"] = request.options
+    config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    return work
+
+
+def _usage_from_stream(events: list[UsageEvent], run_id: str, *, complete: bool) -> UsageEvent:
+    deduped, _duplicates = _dedupe_usage(events)
+    outcome = "success" if complete else "failure"
+    if not deduped:
+        return UsageEvent(
+            provider="opencode",
+            request_id=run_id,
+            attempt_id="1",
+            provenance="unavailable",
+            outcome=outcome,
+        )
+    missing = any(normalize_event_total(event) is None for event in deduped)
+    return UsageEvent(
+        provider="opencode",
+        request_id=run_id,
+        attempt_id="1",
+        input_tokens=sum(event.input_tokens for event in deduped),
+        output_tokens=sum(event.output_tokens for event in deduped),
+        cached_input_tokens=sum(event.cached_input_tokens for event in deduped),
+        reasoning_tokens=sum(event.reasoning_tokens for event in deduped),
+        other_tokens=sum(event.other_tokens for event in deduped),
+        provenance="unavailable" if missing else "measured",
+        outcome=outcome,
+    )
+
+
+def live_transport(
+    request: ArmRequest,
+    *,
+    executor: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    env: dict[str, str] | None = None,
+    root: Path | None = None,
+) -> tuple[str, UsageEvent]:
+    """One real arm run through the existing guarded evaluator machinery.
+
+    Refuses before any subprocess or network activity unless the run is
+    explicitly authorized and bounded. The executor is injectable so the
+    offline test suite can prove the effective per-arm configuration.
+    """
+    environment = dict(os.environ) if env is None else env
+    ready, reason = live_ready(environment)
+    if not ready:
+        raise RuntimeError(f"refusing live evaluation: {reason} (no model call was made)")
+    execute = executor or _sandbox_executor
+    workspace_root = Path(request.config.workspace) if root is None else root
+    workspace = _prepare_live_workspace(workspace_root, request)
+    home = Path(tempfile.mkdtemp(prefix="terse-adaptive-home-"))
+    run_id = f"{request.task.task_id}-{request.arm}-{request.trial}"
+    try:
+        proc = execute(
+            opencode_command(request.config.model, request.prompt),
+            workspace=workspace,
+            home=home,
+            env_extra={"TERSE_EVAL_RUN_ID": run_id},
+        )
+        parsed = _eval_paired_module().parse_opencode_stream(proc.stdout or "", run_id)
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)
+    usage = _usage_from_stream(parsed.events, run_id, complete=parsed.complete)
+    return parsed.final_text, usage
+
+
+def load_tasks(path: Path) -> list[Task]:
+    """Load live tasks; the response contract is data, never inferred."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    tasks: list[Task] = []
+    for entry in raw:
+        records = tuple(
+            ExpectedRecord(
+                path=record["path"],
+                symbol=record["symbol"],
+                line=record.get("line"),
+                numbers=tuple(
+                    (field, NumberToken(token["lexeme"], token["category"]))
+                    for field, token in record.get("numbers", {}).items()
+                ),
+            )
+            for record in entry.get("records", [])
+        )
+        tasks.append(
+            Task(
+                task_id=entry["task_id"],
+                prompt=entry["prompt"],
+                records=records,
+                response_contract=entry.get("response_contract", RESPONSE_CONTRACT),
+            )
+        )
+    return tasks
+
+
+def execute_pairs(config: EvalConfig, tasks: list[Task], transport: Transport) -> list[Attempt]:
+    """Run every task/trial in alternating arm order through one transport.
+
+    Each request is fully described before dispatch (fixed prompt, model,
+    workspace, seed, cache policy and transport; only the renderer option
+    differs), so a spy can prove what each arm actually used.
+    """
     attempts: list[Attempt] = []
     for task in tasks:
         for trial in range(config.trials):
             for order, arm in enumerate(arm_order(config.seed, task.task_id, trial)):
-                output, usage = completer(task, arm, config)
+                request = ArmRequest(
+                    task=task,
+                    trial=trial,
+                    arm=arm,
+                    order=order,
+                    config=config,
+                    options=bridge_options(config, arm),
+                    prompt=task.prompt,
+                )
+                output, usage = transport(request)
                 correct, _checks = check_task(task, output)
                 attempts.append(
                     Attempt(
@@ -288,6 +718,19 @@ def run_pairs(
     return attempts
 
 
+def run_pairs(
+    config: EvalConfig,
+    tasks: list[Task],
+    completer: Callable[[Task, str, EvalConfig], tuple[str, UsageEvent]],
+) -> list[Attempt]:
+    """Compatibility wrapper around the shared execution path."""
+
+    def transport(request: ArmRequest) -> tuple[str, UsageEvent]:
+        return completer(request.task, request.arm, request.config)
+
+    return execute_pairs(config, tasks, transport)
+
+
 # -- Offline fixtures -------------------------------------------------------
 
 
@@ -295,36 +738,35 @@ def _fixture_tasks() -> list[Task]:
     return [
         Task(
             task_id="numeric",
-            prompt="Summarize /ws/pkg/report.py",
-            numeric_literals=("1e-400", "1.234567890123456789", "-0"),
-            expected_paths=("pkg/report.py",),
-            expected_symbols=("render_report",),
+            prompt="Summarize /ws/pkg/report.py: reply with one rows-v1 JSON object.",
+            records=(
+                ExpectedRecord(
+                    path="pkg/report.py",
+                    symbol="render_report",
+                    line=0,
+                    numbers=(("n", NumberToken("1e-400", "float")),),
+                ),
+            ),
         ),
         Task(
             task_id="attribution",
-            prompt="Find the symbol in /ws/pkg/reporting.py",
-            expected_paths=("pkg/reporting.py",),
-            expected_symbols=("render_report",),
+            prompt="Find render_report in /ws/pkg/reporting.py: reply with one rows-v1 object.",
+            records=(ExpectedRecord(path="pkg/reporting.py", symbol="render_report"),),
         ),
     ]
 
 
 def _fixture_completer(task: Task, arm: str, config: EvalConfig) -> tuple[str, UsageEvent]:
-    """Synthetic plumbing: the legacy arm rounds numbers, the adaptive one does not."""
+    """Synthetic plumbing only: each arm wins one task, so neither is assumed better."""
     if task.task_id == "numeric":
-        if arm == "legacy":
-            body = (
-                "pkg/report.py render_report\n"
-                '{"rows": [{"n": 0.0, "line": 0}, {"n": 1.2345678901234567, "line": 1}]}'
-            )
-        else:
-            body = (
-                "pkg/report.py render_report\n"
-                '{"rows": [{"n": 1e-400, "line": 0}, '
-                '{"n": 1.234567890123456789, "line": 1}, {"n": -0, "line": 2}]}'
-            )
+        value = "0.0" if arm == "legacy" else "1e-400"
+        body = (
+            '{"rows": [{"path": "pkg/report.py", "symbol": "render_report", '
+            f'"line": 0, "n": {value}}}]}}'
+        )
     else:
-        body = "pkg/reporting.py: def render_report(rows): ..."
+        path = "pkg/reporting.py" if arm == "legacy" else "pkg/other.py"
+        body = f'{{"rows": [{{"path": "{path}", "symbol": "render_report"}}]}}'
     usage = UsageEvent(
         provider=config.provider,
         request_id=f"{task.task_id}-{arm}",
@@ -342,12 +784,20 @@ def _fixture_completer(task: Task, arm: str, config: EvalConfig) -> tuple[str, U
 def dry_run(config: EvalConfig) -> dict[str, Any]:
     attempts = run_pairs(config, _fixture_tasks(), _fixture_completer)
     report = build_report(config, _fixture_tasks(), attempts)
-    # Plumbing assertions: the oracles must catch the legacy rounding and the
-    # accounting must stay defined only while a task is accepted.
+    # Plumbing assertions: the oracles must catch a wrong number and a wrong
+    # record, and either synthetic arm may win a task.
     legacy_numeric = next(a for a in attempts if a.task_id == "numeric" and a.arm == "legacy")
     adaptive_numeric = next(a for a in attempts if a.task_id == "numeric" and a.arm == "adaptive")
+    legacy_attribution = next(
+        a for a in attempts if a.task_id == "attribution" and a.arm == "legacy"
+    )
+    adaptive_attribution = next(
+        a for a in attempts if a.task_id == "attribution" and a.arm == "adaptive"
+    )
     assert legacy_numeric.correct is False
     assert adaptive_numeric.correct is True
+    assert legacy_attribution.correct is True
+    assert adaptive_attribution.correct is False
     assert report["arms"]["adaptive"]["tokens_per_accepted"] is not None
     zero = summarize(
         [
@@ -376,6 +826,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--model", default="")
     parser.add_argument("--workspace", default=".")
+    parser.add_argument("--tasks", default="", help="JSON task manifest for a live run")
     parser.add_argument("--trials", type=int, default=2)
     parser.add_argument("--seed", type=int, default=7)
     args = parser.parse_args(argv)
@@ -388,24 +839,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         report = dry_run(config)
     else:
-        import os
-
         env = dict(os.environ)
-        if not live_authorized(env):
+        ready, reason = live_ready(env)
+        if not ready:
             print(
-                "refusing live evaluation: set TERSE_LIVE_EVAL=1 and TERSE_EVAL_MODEL "
-                "(no model call was made)",
-                file=__import__("sys").stderr,
+                f"refusing live evaluation: {reason} (no model call was made)",
+                file=sys.stderr,
             )
             return 2
-        # The sandboxed live runner belongs to benchmarks/eval_paired.py; this
-        # prepared harness stops before any provider contact.
-        print(
-            "live transport is prepared but not executed by this harness; "
-            "use benchmarks/eval_paired.py for an authorized live run",
-            file=__import__("sys").stderr,
+        if not args.tasks:
+            print("refusing live evaluation: --tasks manifest required", file=sys.stderr)
+            return 2
+        tasks = load_tasks(Path(args.tasks))
+        attempts = execute_pairs(config, tasks, live_transport)
+        report = build_report(config, tasks, attempts)
+        report["live"] = True
+        report["limits"] = live_limits(env)
+        report["note"] = (
+            "live paired run through the guarded evaluator; provider usage and task "
+            "quality are only as credible as the recorded usage coverage"
         )
-        return 2
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     return 0

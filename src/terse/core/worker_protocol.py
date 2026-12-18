@@ -160,23 +160,35 @@ class FrameSplitter:
     """Incrementally split a byte stream into LF-delimited frames.
 
     The buffer never exceeds the per-frame bound: an oversized line is
-    reported as soon as it is observed, with or without its LF.
+    reported as soon as it is observed, with or without its LF. Scanning
+    resumes where the previous feed stopped, so small reads stay linear.
     """
 
     buffer: bytearray = field(default_factory=bytearray)
+    _scan: int = 0
 
     def feed(self, chunk: bytes) -> FeedResult:
         self.buffer.extend(chunk)
         frames: list[bytes] = []
+        cursor = 0
+        scan = self._scan
         while True:
-            index = self.buffer.find(b"\n")
+            index = self.buffer.find(b"\n", scan)
             if index < 0:
+                scan = len(self.buffer)
                 break
-            frame = bytes(self.buffer[:index])
-            del self.buffer[: index + 1]
+            frame = bytes(self.buffer[cursor:index])
+            cursor = index + 1
+            scan = cursor
             if len(frame) > MAX_FRAME_BYTES:
+                del self.buffer[:cursor]
+                self._scan = 0
                 return FeedResult(tuple(frames), "frame_too_large")
             frames.append(frame)
+        if cursor:
+            del self.buffer[:cursor]
+            scan -= cursor
+        self._scan = scan
         if len(self.buffer) > MAX_FRAME_BYTES:
             return FeedResult(tuple(frames), "frame_too_large")
         return FeedResult(tuple(frames))

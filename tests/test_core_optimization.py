@@ -102,6 +102,35 @@ def test_sensitive_output_passes_and_is_detected() -> None:
     assert result.action == "pass"
 
 
+def test_sensitive_prefilters_preserve_every_verdict() -> None:
+    from terse.core import optimization
+
+    corpus = [
+        "",
+        "ordinary text " * 100,
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "AKIAABCDEFGHIJKLMNOP",
+        "ghp_" + "a" * 30,
+        "gho_" + "b" * 25,
+        "xoxb-1234567890-abc",
+        "password = hunter2",
+        "PASSWORD: hunter2",
+        "api_key=abcd1234",
+        "api-key: abcd1234",
+        "access_token: abcd1234",
+        "secret=abcd1234",
+        "Bearer abcdefghijklmnopqrstuvwxyz",
+        "bearer abcdefghijklmnopqrstuvwxyz",
+        "my password is hunter2",
+        "secret",
+        "x" * 10_000,
+    ]
+    for text in corpus:
+        expected = any(pattern.search(text) for pattern in optimization._SENSITIVE_PATTERNS)
+        assert optimization.looks_sensitive(text) is expected, text[:40]
+
+
 def test_double_transformation_is_idempotent() -> None:
     once = transform_tool_output(evidence(PYTEST_FAIL), recoverable=True)
     assert once.action == "transform"

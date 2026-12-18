@@ -24,16 +24,22 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
+import math
 import os
 import platform
 import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections import Counter
+from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +48,7 @@ SEED = 1234
 
 HARNESS = r"""
 const fs = await import("node:fs");
+const crypto = await import("node:crypto");
 const bridge = (await import("./bridge/index.ts")).default;
 const ws = process.argv[2];
 const python = process.argv[3];
@@ -49,7 +56,18 @@ const transport = process.env.TERSE_BENCH_TRANSPORT;
 const concurrency = Number(process.env.TERSE_BENCH_CONCURRENCY ?? "1");
 const warmup = Number(process.env.TERSE_BENCH_WARMUP ?? "0");
 const adaptive = process.env.TERSE_BENCH_ADAPTIVE === "1";
+const probe = process.env.TERSE_BENCH_PROBE === "1";
 const inputs = JSON.parse(fs.readFileSync(process.env.TERSE_BENCH_INPUT, "utf-8"));
+const meta = {
+  run: process.env.TERSE_BENCH_RUN,
+  phase: process.env.TERSE_BENCH_PHASE,
+  workload: process.env.TERSE_BENCH_WORKLOAD,
+  trial: Number(process.env.TERSE_BENCH_TRIAL ?? "-1"),
+  hook: "execute.after",
+  transport,
+  renderer: adaptive ? "adaptive" : "legacy",
+};
+const digest = (text) => crypto.createHash("sha256").update(text, "utf-8").digest("hex");
 const registered = [];
 const ctx = {
   options: {
@@ -65,33 +83,44 @@ const ctx = {
 };
 const teardown = await bridge.setup(ctx);
 const hook = registered.find((r) => r.name === "execute.after");
-const latencies = [];
-const changed = [];
-const outputBytes = [];
-const refs = [];
-let coldMs = null;
-async function one(text) {
+const records = [];
+let ordinal = 0;
+async function one(text, warmupFlag, probeFlag) {
+  // Key and record are created before dispatch; completion order never
+  // determines which request a measurement belongs to.
+  const record = {
+    ...meta, ordinal: ordinal++, warmup: warmupFlag, probe: probeFlag,
+    inputSha256: digest(text), inputBytes: Buffer.byteLength(text, "utf-8"),
+    startedAt: performance.now(), outcome: "pending",
+  };
+  records.push(record);
   const event = { status: "completed", tool: "bash", result: text };
-  const t0 = performance.now();
-  await hook.fn(event);
-  const latency = performance.now() - t0;
-  if (coldMs === null) coldMs = latency;
-  latencies.push(latency);
-  changed.push(event.result !== text);
-  outputBytes.push(Buffer.byteLength(String(event.result), "utf-8"));
-  refs.push((String(event.result).match(/blob:[0-9a-f]{64}/) || [null])[0]);
+  try {
+    await hook.fn(event);
+    record.outcome = "success";
+  } catch (error) {
+    record.outcome = "error";
+    record.error = String(error && error.message ? error.message : error).slice(0, 200);
+  }
+  record.latencyMs = performance.now() - record.startedAt;
+  const output = String(event.result);
+  record.outputSha256 = digest(output);
+  record.outputBytes = Buffer.byteLength(output, "utf-8");
+  record.changed = output !== text;
+  record.blobCandidates = [...new Set(output.match(/blob:[0-9a-f]{64}/g) || [])];
 }
-for (const text of inputs.slice(0, warmup)) await one(text);
-latencies.length = 0; changed.length = 0; outputBytes.length = 0; refs.length = 0;
+const body = probe ? inputs.slice(0, -1) : inputs;
+for (const text of body.slice(0, warmup)) await one(text, true, false);
+const rest = body.slice(warmup);
 if (concurrency === 1) {
-  for (const text of inputs.slice(warmup)) await one(text);
+  for (const text of rest) await one(text, false, false);
 } else {
-  const rest = inputs.slice(warmup);
   for (let i = 0; i < rest.length; i += concurrency) {
-    await Promise.all(rest.slice(i, i + concurrency).map(one));
+    await Promise.all(rest.slice(i, i + concurrency).map((text) => one(text, false, false)));
   }
 }
-console.log(JSON.stringify({ latencies, changed, outputBytes, coldMs, refs }));
+if (probe) await one(inputs[inputs.length - 1], false, true);
+console.log(JSON.stringify({ records }));
 if (typeof teardown === "function") await teardown();
 """
 
@@ -240,6 +269,46 @@ class _RssSampler(threading.Thread):
         return second - first
 
 
+_RUN_SEQ = itertools.count()
+
+# Fixture manifest: which workloads are designed to be reducible per renderer.
+# Measured behavior never defines intent; a mismatch is reported instead.
+REDUCIBLE = {
+    "legacy": frozenset({"verbose_test_failure", "large_unicode"}),
+    "adaptive": frozenset(
+        {"verbose_test_failure", "large_unicode", "nested_data", "precision_json"}
+    ),
+}
+
+
+def _intended_action(workload: str, renderer: str) -> str:
+    return "transform" if workload in REDUCIBLE[renderer] else "pass"
+
+
+_REQUIRED_KEY_FIELDS = (
+    "run",
+    "phase",
+    "workload",
+    "trial",
+    "hook",
+    "transport",
+    "renderer",
+    "ordinal",
+)
+
+
+def _record_key(record: dict[str, Any]) -> tuple[Any, ...]:
+    missing = [field for field in _REQUIRED_KEY_FIELDS if field not in record]
+    if missing:
+        raise KeyError(f"record missing key fields: {missing}")
+    return tuple(record[field] for field in _REQUIRED_KEY_FIELDS)
+
+
+def _key_label(key: tuple[Any, ...]) -> str:
+    _run, phase, workload, trial, _hook, transport, renderer, ordinal = key
+    return f"{workload}/{phase}/{transport}/{renderer}/trial{trial}/#{ordinal}"
+
+
 def _run_bridge(
     work: Path,
     ws: Path,
@@ -251,6 +320,10 @@ def _run_bridge(
     concurrency: int,
     wrapper_log: Path,
     adaptive: bool = False,
+    phase: str = "sequential",
+    workload: str = "",
+    trial: int = 0,
+    probe: bool = False,
 ) -> dict[str, Any]:
     input_file = work / "inputs.json"
     input_file.write_text(json.dumps(inputs))
@@ -258,6 +331,7 @@ def _run_bridge(
     wrapper.write_text(WRAPPER.format(log=wrapper_log, python=python))
     wrapper.chmod(0o755)
     wrapper_log.write_text("")
+    run_id = f"run-{next(_RUN_SEQ):04d}"
     env = {
         **os.environ,
         "TERSE_BENCH_TRANSPORT": transport,
@@ -265,6 +339,11 @@ def _run_bridge(
         "TERSE_BENCH_WARMUP": str(warmup),
         "TERSE_BENCH_INPUT": str(input_file),
         "TERSE_BENCH_ADAPTIVE": "1" if adaptive else "0",
+        "TERSE_BENCH_PROBE": "1" if probe else "0",
+        "TERSE_BENCH_RUN": run_id,
+        "TERSE_BENCH_PHASE": phase,
+        "TERSE_BENCH_WORKLOAD": workload,
+        "TERSE_BENCH_TRIAL": str(trial),
     }
     bun = shutil.which("bun")
     proc = subprocess.Popen(
@@ -301,33 +380,224 @@ def _percentile(values: list[float], fraction: float) -> float:
 
 def _merge(runs: list[dict[str, Any]]) -> dict[str, Any]:
     merged: dict[str, Any] = {
-        "latencies": [],
-        "changed": [],
-        "outputBytes": [],
-        "refs": [],
+        "records": [],
         "colds": [],
         "process_starts": 0,
         "peak_rss_kb": 0,
         "wall_s": 0.0,
     }
     for run in runs:
-        merged["latencies"].extend(run["latencies"])
-        merged["changed"].extend(run["changed"])
-        merged["outputBytes"].extend(run["outputBytes"])
-        merged["refs"].extend(run.get("refs", []))
-        merged["colds"].append(run["coldMs"])
+        records = run["records"]
+        merged["records"].extend(records)
+        merged["colds"].append(records[0]["latencyMs"] if records else 0.0)
         merged["process_starts"] += run["process_starts"]
         merged["peak_rss_kb"] = max(merged["peak_rss_kb"], run["peak_rss_kb"])
         merged["wall_s"] += run["wall_s"]
     return merged
 
 
-def _summarize(arm: dict[str, Any]) -> dict[str, Any]:
-    latencies = arm["latencies"]
-    total = len(latencies)
-    changed = sum(1 for flag in arm["changed"] if flag)
-    output_bytes = sum(arm["outputBytes"])
+_MARKER_LINE = re.compile(
+    r"^(terse-filtered|pytest):"
+    r"|Original authorized output:"
+    r"|retained version="
+    r"|exact original retained"
+)
+_TOKEN = re.compile(r"[A-Za-z0-9_./:=+<>-]+")
+_JSON_WORKLOADS = frozenset({"nested_data", "precision_json"})
+
+
+def _strip_markers(text: str, refs: list[str]) -> str:
+    kept = []
+    for line in text.splitlines():
+        if any(ref in line for ref in refs):
+            continue
+        if _MARKER_LINE.search(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _meaning_ok(workload: str, original: bytes | None, output: str, refs: list[str]) -> bool:
+    """Workload-specific independent check of the reduced text."""
+    if original is None:
+        return False
+    visible = _strip_markers(output, refs)
+    if not visible.strip():
+        return False
+    source = original.decode("utf-8", "replace")
+    if workload in _JSON_WORKLOADS:
+        try:
+            before = json.loads(source, parse_float=Decimal)
+            after = json.loads(visible, parse_float=Decimal)
+        except (json.JSONDecodeError, ValueError):
+            return False
+        return before == after
+    tokens = _TOKEN.findall(visible)
+    source_tokens = _TOKEN.findall(source)
+    position = 0
+    for token in tokens:
+        while position < len(source_tokens) and source_tokens[position] != token:
+            position += 1
+        if position == len(source_tokens):
+            return False
+        position += 1
+    return True
+
+
+def _verify_requests(
+    records: list[dict[str, Any]],
+    originals: dict[tuple[Any, ...], bytes],
+    intended: Callable[[dict[str, Any]], str],
+    recover: Callable[[str], bytes | None],
+    cache: dict[str, bytes | None] | None = None,
+) -> None:
+    """Attach per-request verdicts; mutate records, never persist payloads."""
+    verified: dict[str, bytes | None] = {} if cache is None else cache
+    for record in records:
+        key = _record_key(record)
+        record["keyLabel"] = _key_label(key)
+        record["intended"] = intended(record)
+        original = originals.get(key)
+        if original is None:
+            record["missing_original"] = True
+        if record.get("outcome") != "success":
+            record["visible_meaning_ok"] = False
+            record["visible_meaning_reason"] = f"outcome:{record.get('outcome')}"
+        elif record.get("changed"):
+            candidates = list(record.get("blobCandidates") or [])
+            resolved: list[tuple[str, bytes]] = []
+            for ref in candidates:
+                if ref not in verified:
+                    verified[ref] = recover(ref)
+                data = verified[ref]
+                if data is not None:
+                    resolved.append((ref, data))
+            if not candidates:
+                record["recovery_ok"] = False
+                record["recovery_reason"] = "missing-marker"
+            elif not resolved:
+                record["recovery_ok"] = False
+                record["recovery_reason"] = "unrecoverable-marker"
+            elif len(resolved) > 1:
+                record["recovery_ok"] = False
+                record["recovery_reason"] = "ambiguous-marker"
+            elif original is not None and resolved[0][1] != original:
+                record["recovery_ok"] = False
+                record["recovery_reason"] = "wrong-original"
+            else:
+                record["recovery_ok"] = True
+            visible = record.pop("visibleText", None)
+            record["visible_meaning_ok"] = (
+                True
+                if visible is None
+                else _meaning_ok(record.get("workload", ""), original, visible, candidates)
+            )
+        else:
+            record["recovery_ok"] = None
+            record["visible_meaning_ok"] = record.get("outputSha256") == record.get("inputSha256")
+        record.pop("visibleText", None)
+        if record["intended"] == "transform" and not record.get("changed"):
+            record["unexpected_fallback"] = True
+        if record["intended"] == "pass" and record.get("changed"):
+            record["unexpected_transform"] = True
+
+
+def _verify_run(
+    ws: Path,
+    run: dict[str, Any],
+    inputs: list[str],
+    intended: Callable[[dict[str, Any]], str],
+    recover: Callable[[str], bytes | None] | None = None,
+    cache: dict[str, bytes | None] | None = None,
+) -> None:
+    originals: dict[tuple[Any, ...], bytes] = {}
+    for record in run["records"]:
+        if record.get("probe"):
+            original = inputs[-1]
+        else:
+            index = record["ordinal"]
+            if index >= len(inputs):
+                raise IndexError(f"record ordinal {index} outside the input manifest")
+            original = inputs[index]
+        originals[_record_key(record)] = original.encode()
+    if recover is None:
+        from terse.application import TerseService
+
+        service = TerseService(ws)
+
+        def recover(ref: str) -> bytes | None:
+            result = service.recover(ref)
+            return result.data if result.status == "ok" else None
+
+    _verify_requests(run["records"], originals, intended, recover, cache)
+
+
+def _aggregate_verdicts(records: list[dict[str, Any]]) -> dict[str, Any]:
+    counter = Counter(_record_key(record) for record in records)
+    changed = [record for record in records if record.get("changed")]
+    recovery_failed = [
+        _key_label(_record_key(record)) + ":" + record.get("recovery_reason", "failed")
+        for record in changed
+        if not record.get("recovery_ok")
+    ]
     return {
+        "unique_keys": len(counter),
+        "duplicate_keys": sorted(_key_label(key) for key, count in counter.items() if count > 1),
+        "missing_originals": sorted(
+            _key_label(_record_key(record)) for record in records if record.get("missing_original")
+        ),
+        "outcomes": {
+            "success": sum(1 for record in records if record.get("outcome") == "success"),
+            "error": sum(1 for record in records if record.get("outcome") != "success"),
+        },
+        "recovery_checked": len(changed),
+        "recovery_verified": sum(1 for record in changed if record.get("recovery_ok")),
+        "recovery_failed": recovery_failed,
+        "visible_meaning_failed": [
+            _key_label(_record_key(record)) + ":" + record.get("visible_meaning_reason", "mismatch")
+            for record in records
+            if not record.get("visible_meaning_ok")
+        ],
+        "unexpected_fallbacks": [
+            _key_label(_record_key(record))
+            for record in records
+            if record.get("unexpected_fallback")
+        ],
+        "unexpected_transforms": [
+            _key_label(_record_key(record))
+            for record in records
+            if record.get("unexpected_transform")
+        ],
+        "unexpected_fallback": any(record.get("unexpected_fallback") for record in records),
+        "probes": sum(1 for record in records if record.get("probe")),
+        "probes_ok": sum(
+            1
+            for record in records
+            if record.get("probe") and record.get("changed") and record.get("outcome") == "success"
+        ),
+        "transforms_expected": sum(
+            1 for record in records if record.get("intended") == "transform"
+        ),
+        "transforms_verified": sum(
+            1
+            for record in records
+            if record.get("intended") == "transform"
+            and record.get("changed")
+            and record.get("recovery_ok")
+        ),
+        "recover_refs": sorted(
+            {ref for record in changed for ref in record.get("blobCandidates", [])}
+        ),
+    }
+
+
+def _summarize(arm: dict[str, Any]) -> dict[str, Any]:
+    records = [record for record in arm["records"] if not record.get("warmup")]
+    latencies = [record["latencyMs"] for record in records]
+    total = len(records)
+    changed = sum(1 for record in records if record.get("changed"))
+    output_bytes = sum(record.get("outputBytes", 0) for record in records)
+    summary = {
         "requests": total,
         "p50_ms": round(_percentile(latencies, 0.50), 2),
         "p95_ms": round(_percentile(latencies, 0.95), 2),
@@ -339,25 +609,10 @@ def _summarize(arm: dict[str, Any]) -> dict[str, Any]:
         "transformed": changed,
         "expected_pass_through": total - changed,
         "fallback_rate": round((total - changed) / total, 4) if total else 0.0,
-        "recover_refs": sorted({ref for ref in arm.get("refs", []) if ref}),
         "peak_rss_kb": arm["peak_rss_kb"],
         "wall_s": round(arm["wall_s"], 2),
     }
-
-
-def _verify_recovery(ws: Path, inputs: list[str], summary: dict[str, Any]) -> dict[str, Any]:
-    """Every reduced output must recover to one of this workspace's inputs."""
-    from terse.application import TerseService
-
-    service = TerseService(ws)
-    originals = {text.encode() for text in inputs}
-    checked: dict[str, bool] = {}
-    for ref in summary.get("recover_refs", []):
-        result = service.recover(ref)
-        checked[ref] = result.status == "ok" and result.data in originals
-    summary["recovery_checked"] = len(checked)
-    summary["recovery_verified"] = sum(checked.values())
-    summary["recovery_failed"] = sorted(ref for ref, ok in checked.items() if not ok)
+    summary.update(_aggregate_verdicts(records))
     return summary
 
 
@@ -407,11 +662,11 @@ def _renderer_paired(ws: Path, python: str, data: dict[str, str]) -> dict[str, A
     """Legacy vs adaptive through one fixed transport (one-shot CLI)."""
     results: dict[str, Any] = {}
     for name, text in data.items():
-        results[name] = _render_one(ws, python, text)
+        results[name] = _render_one(ws, python, name, text)
     return results
 
 
-def _render_one(ws: Path, python: str, text: str) -> dict[str, Any]:
+def _render_one(ws: Path, python: str, name: str, text: str) -> dict[str, Any]:
     from terse.application import TerseService
     from terse.core.measurement import estimate_tokens
 
@@ -433,6 +688,7 @@ def _render_one(ws: Path, python: str, text: str) -> dict[str, Any]:
         )
         reply = json.loads(proc.stdout)
         visible = str(reply.get("output") or text)
+        refs = sorted(set(re.findall(r"blob:[0-9a-f]{64}", visible)))
         exact_recovery = visible == text
         if reply.get("recover_ref"):
             result = TerseService(ws).recover(reply["recover_ref"])
@@ -442,6 +698,8 @@ def _render_one(ws: Path, python: str, text: str) -> dict[str, Any]:
             "model_visible_bytes": len(visible.encode()),
             "estimated_tokens": estimate_tokens(len(visible.encode())),
             "exact_recovery": exact_recovery,
+            "visible_meaning_ok": _meaning_ok(name, text.encode(), visible, refs),
+            "recover_ref": reply.get("recover_ref"),
         }
 
     legacy = run(False)
@@ -461,14 +719,16 @@ def _bridge_renderer_matrix(
     python: str,
     data: dict[str, str],
     wrapper_log: Path,
+    cache: dict[str, bytes | None],
 ) -> dict[str, Any]:
-    """The real bridge for transport x renderer, with exact recovery checks."""
+    """The real bridge for transport x renderer, with per-request verdicts."""
     results: dict[str, Any] = {}
     for name in ("nested_data", "precision_json"):
         text = data[name]
         arm: dict[str, Any] = {}
         for transport in ("oneshot", "worker"):
             for adaptive in (False, True):
+                renderer = "adaptive" if adaptive else "legacy"
                 run = _run_bridge(
                     work,
                     ws,
@@ -479,37 +739,72 @@ def _bridge_renderer_matrix(
                     concurrency=1,
                     wrapper_log=wrapper_log,
                     adaptive=adaptive,
+                    phase="renderer_matrix",
+                    workload=name,
+                    trial=0,
                 )
-                summary = _verify_recovery(ws, [text] * 5, _summarize(_merge([run])))
-                arm[f"{transport}:{'adaptive' if adaptive else 'legacy'}"] = summary
+                _verify_run(
+                    ws,
+                    run,
+                    [text] * 5,
+                    lambda record, name=name, renderer=renderer: _intended_action(name, renderer),
+                    cache=cache,
+                )
+                arm[f"{transport}:{renderer}"] = _summarize(_merge([run]))
         results[name] = arm
     return results
 
 
 def _mixed_oversized_burst(
-    work: Path, ws: Path, python: str, data: dict[str, str], wrapper_log: Path
+    work: Path,
+    ws: Path,
+    python: str,
+    data: dict[str, str],
+    wrapper_log: Path,
+    cache: dict[str, bytes | None],
 ) -> dict[str, Any]:
-    """One 9 MiB request beside normal ones: only the oversized stays native."""
+    """One 9 MiB request beside normal ones, in both orders, with a liveness probe."""
     big = "x" * (9 * 1024 * 1024)
     normal = data["verbose_test_failure"]
-    inputs = [big, normal, normal, normal]
     results: dict[str, Any] = {}
     for transport in ("oneshot", "worker"):
-        run = _run_bridge(
-            work,
-            ws,
-            python,
-            transport,
-            inputs,
-            warmup=0,
-            concurrency=4,
-            wrapper_log=wrapper_log,
-        )
-        summary = _verify_recovery(ws, inputs, _summarize(_merge([run])))
-        summary["expected_transformed"] = 3
-        summary["unexpected_fallback"] = summary["transformed"] < 3
-        summary["oversized_passed_through"] = summary["transformed"] == 3
-        results[transport] = summary
+        for order in ("big-first", "big-last"):
+            burst = (
+                [big, normal, normal, normal]
+                if order == "big-first"
+                else [
+                    normal,
+                    normal,
+                    normal,
+                    big,
+                ]
+            )
+            big_index = burst.index(big)
+            inputs = burst + [normal]
+            run = _run_bridge(
+                work,
+                ws,
+                python,
+                transport,
+                inputs,
+                warmup=0,
+                concurrency=4,
+                wrapper_log=wrapper_log,
+                phase="mixed",
+                workload="mixed",
+                trial=0,
+                probe=True,
+            )
+
+            def intended(record: dict[str, Any], big_index: int = big_index) -> str:
+                if record.get("probe"):
+                    return "transform"
+                return "pass" if record["ordinal"] == big_index else "transform"
+
+            _verify_run(ws, run, inputs, intended, cache=cache)
+            summary = _summarize(_merge([run]))
+            summary["oversized_unchanged"] = not summary["unexpected_transforms"]
+            results[f"{transport}:{order}"] = summary
     return results
 
 
@@ -542,55 +837,347 @@ def _context_tables(tmp: Path, python: str) -> dict[str, Any]:
     }
 
 
-def qualification_reasons(report: dict[str, Any], *, quick: bool = False) -> list[str]:
-    """Every semantic or performance regression blocks qualification."""
-    reasons: list[str] = []
+QUALIFICATION_SCHEMA_VERSION = 2
+REQUIRED_WORKLOADS = (
+    "short_pass",
+    "verbose_test_failure",
+    "repetitive_rows",
+    "source_snippet",
+    "nested_data",
+    "precision_json",
+    "large_unicode",
+    "near_limit",
+)
+REQUIRED_RENDERER_WORKLOADS = ("nested_data", "precision_json")
+REQUIRED_RENDERER_ARMS = (
+    "oneshot:legacy",
+    "oneshot:adaptive",
+    "worker:legacy",
+    "worker:adaptive",
+)
+REQUIRED_MIXED_SCENARIOS = (
+    "oneshot:big-first",
+    "oneshot:big-last",
+    "worker:big-first",
+    "worker:big-last",
+)
+MIN_PAIRS = 30
+MIN_SUSTAINED_REQUESTS = 200
+P95_LIMIT = 1.25
+FALLBACK_ALLOWANCE = 0.05
+MAX_SUSTAINED_STARTS = 2
+MAX_RSS_GROWTH_KB = 30_000
+
+
+def _finite(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _summary_problems(scope: str, label: str, summary: Any) -> tuple[list[str], list[str]]:
+    """Return (integrity, malformed) problems for one measured arm summary."""
+    integrity: list[str] = []
+    malformed: list[str] = []
+    if not isinstance(summary, dict):
+        return integrity, [f"{scope}/{label}: missing arm summary"]
+    for field in ("requests", "unique_keys", "p50_ms", "p95_ms", "fallback_rate"):
+        if not _finite(summary.get(field)):
+            malformed.append(f"{scope}/{label}: missing or malformed {field}")
+    for field in ("transforms_expected", "transforms_verified"):
+        if not _finite(summary.get(field)):
+            malformed.append(f"{scope}/{label}: missing or malformed {field}")
+    if malformed:
+        return integrity, malformed
+    if summary["transforms_verified"] != summary["transforms_expected"]:
+        integrity.append(f"{scope}/{label}: expected transform did not succeed")
+    if summary["requests"] <= 0:
+        malformed.append(f"{scope}/{label}: no measured requests")
+    if summary.get("unique_keys") != summary["requests"]:
+        integrity.append(f"{scope}/{label}: duplicate or absent request IDs")
+    if summary.get("missing_originals"):
+        integrity.append(f"{scope}/{label}: request without an input manifest entry")
+    if summary.get("recovery_failed"):
+        integrity.append(f"{scope}/{label}: recovery mismatch")
+    if summary.get("visible_meaning_failed"):
+        integrity.append(f"{scope}/{label}: changed visible meaning")
+    if summary.get("unexpected_fallbacks"):
+        integrity.append(f"{scope}/{label}: expected transform did not succeed")
+    if summary.get("transformed", 0) > 0 and summary.get("recovery_checked", 0) == 0:
+        integrity.append(f"{scope}/{label}: unverified transform")
+    if summary.get("recovery_checked", 0) != summary.get("recovery_verified", 0):
+        integrity.append(f"{scope}/{label}: unverified transform")
+    outcomes = summary.get("outcomes") or {}
+    if outcomes.get("error"):
+        integrity.append(f"{scope}/{label}: {outcomes['error']} failed request(s)")
+    return integrity, malformed
+
+
+def _expected_requests(name: str, pairs: int) -> int:
+    per_run = {"near_limit": 3, "large_unicode": 10}.get(name, 20)
+    return (per_run - 1) * pairs  # one warm-up request per run is excluded
+
+
+def _expected_burst(name: str) -> int:
+    burst = 8 if name == "near_limit" else 40
+    return burst - (8 if burst >= 40 else 1)
+
+
+def qualification(report: dict[str, Any], *, quick: bool = False) -> dict[str, Any]:
+    """Evidence-driven qualification with a separate status per configuration.
+
+    Old reports without request-level proof are incomplete, not promotable.
+    """
+    insufficient: list[str] = []
+    scoped: dict[str, list[str]] = {}
+    transport: list[str] = []
+    renderer: list[str] = []
+
+    def scope_reasons(scope: str) -> list[str]:
+        return scoped.setdefault(scope, [])
+
+    if report.get("schema_version") != QUALIFICATION_SCHEMA_VERSION:
+        insufficient.append(
+            f"report schema version {report.get('schema_version')!r}: request-level evidence "
+            "required; old reports cannot be promoted retroactively"
+        )
+    if report.get("evidence_kind") != "measured":
+        insufficient.append("synthetic-only evidence cannot qualify a default")
     if quick:
-        reasons.append("quick run cannot qualify a default")
-    warm_latency_improved = 0
-    p95_regressions = 0
-    for name, entry in report.get("workloads", {}).items():
+        insufficient.append("quick run cannot qualify a default")
+    pairs = report.get("pairs")
+    if not isinstance(pairs, int) or pairs < MIN_PAIRS:
+        insufficient.append(f"fewer than {MIN_PAIRS} matched pairs: {pairs!r}")
+
+    workloads = report.get("workloads")
+    if not isinstance(workloads, dict):
+        insufficient.append("missing workloads section")
+        workloads = {}
+    for name in REQUIRED_WORKLOADS:
+        entry = workloads.get(name)
+        if not isinstance(entry, dict):
+            insufficient.append(f"missing required workload {name}")
+            continue
         for phase in ("sequential", "burst"):
-            seq = entry[phase]
             for arm in ("oneshot", "worker"):
-                summary = seq[arm]
-                if summary.get("recovery_failed"):
-                    reasons.append(f"{name}/{phase}/{arm}: recovery mismatch")
-                if summary.get("transformed", 0) > 0 and summary.get("recovery_verified", 0) == 0:
-                    reasons.append(f"{name}/{phase}/{arm}: no verified recovery")
-                if summary.get("unexpected_fallback"):
-                    reasons.append(f"{name}/{phase}/{arm}: unexpected fallback")
-            if phase == "sequential":
-                if seq["worker"]["p50_ms"] < seq["oneshot"]["p50_ms"]:
-                    warm_latency_improved += 1
-                if seq["worker"]["p95_ms"] > seq["oneshot"]["p95_ms"] * 1.25:
-                    p95_regressions += 1
-                if seq["worker"]["fallback_rate"] > seq["oneshot"]["fallback_rate"] + 0.05:
-                    reasons.append(f"{name}: worker fallback rate higher than one-shot")
-    for name, arms in report.get("renderer_matrix", {}).items():
-        for arm_name, summary in arms.items():
-            if summary.get("recovery_failed"):
-                reasons.append(f"renderer {name}/{arm_name}: recovery mismatch")
-            if "adaptive" in arm_name and summary.get("transformed", 0) == 0:
-                reasons.append(f"renderer {name}/{arm_name}: adaptive lost every eligible result")
-    for transport, summary in report.get("mixed_burst", {}).items():
-        if not summary.get("oversized_passed_through"):
-            reasons.append(f"mixed burst/{transport}: normal result lost beside oversized")
-        if summary.get("recovery_failed"):
-            reasons.append(f"mixed burst/{transport}: recovery mismatch")
+                summary = (entry.get(phase) or {}).get(arm)
+                integrity, malformed = _summary_problems(
+                    f"{arm}:legacy", f"{name}/{phase}", summary
+                )
+                scope_reasons(f"{arm}:legacy").extend(integrity)
+                insufficient.extend(malformed)
+        sequential = entry.get("sequential") or {}
+        for arm in ("oneshot", "worker"):
+            summary = sequential.get(arm)
+            if isinstance(summary, dict) and isinstance(pairs, int):
+                expected = _expected_requests(name, pairs)
+                if summary.get("requests") != expected:
+                    insufficient.append(
+                        f"{name}/{arm}: {summary.get('requests')!r} requests, expected {expected}"
+                    )
+        burst = entry.get("burst") or {}
+        for arm in ("oneshot", "worker"):
+            summary = burst.get(arm)
+            if isinstance(summary, dict) and summary.get("requests") != _expected_burst(name):
+                insufficient.append(
+                    f"{name}/burst/{arm}: {summary.get('requests')!r} requests, "
+                    f"expected {_expected_burst(name)}"
+                )
+
+    improved = 0
+    for name in REQUIRED_WORKLOADS:
+        entry = workloads.get(name) or {}
+        sequential = entry.get("sequential") or {}
+        oneshot = sequential.get("oneshot") or {}
+        worker = sequential.get("worker") or {}
+        if not (_finite(oneshot.get("p50_ms")) and _finite(worker.get("p50_ms"))):
+            continue
+        if worker["p50_ms"] < oneshot["p50_ms"]:
+            improved += 1
+        if worker["p95_ms"] > oneshot["p95_ms"] * P95_LIMIT:
+            transport.append(f"{name}: worker warm p95 above {P95_LIMIT}x one-shot")
+        if worker["fallback_rate"] > oneshot["fallback_rate"] + FALLBACK_ALLOWANCE:
+            transport.append(f"{name}: worker fallback rate increase above {FALLBACK_ALLOWANCE}")
+    if improved == 0:
+        transport.append("no warm p50 latency improvement")
+
     sustained = report.get("sustained_run")
-    if sustained:
-        if sustained["process_starts"] > 2:
-            reasons.append(
-                f"{sustained['process_starts']} worker process starts during a sustained run"
+    if not isinstance(sustained, dict):
+        insufficient.append("missing sustained run")
+    else:
+        if sustained.get("requests", 0) < MIN_SUSTAINED_REQUESTS:
+            insufficient.append(
+                f"sustained run has {sustained.get('requests')!r} requests, "
+                f"expected at least {MIN_SUSTAINED_REQUESTS}"
             )
-        if sustained["rss_growth_kb"] > 30_000:
-            reasons.append(f"RSS grew {sustained['rss_growth_kb']} KiB during a sustained run")
-    if warm_latency_improved == 0:
-        reasons.append("no warm p50 latency improvement")
-    if p95_regressions:
-        reasons.append(f"material p95 regression on {p95_regressions} workload(s)")
-    return reasons
+        if not _finite(sustained.get("process_starts")) or not _finite(
+            sustained.get("rss_growth_kb")
+        ):
+            insufficient.append("sustained run metrics are malformed")
+        else:
+            if sustained["process_starts"] > MAX_SUSTAINED_STARTS:
+                transport.append(
+                    f"{sustained['process_starts']} worker process starts during a sustained run"
+                )
+            if sustained["rss_growth_kb"] > MAX_RSS_GROWTH_KB:
+                transport.append(
+                    f"RSS grew {sustained['rss_growth_kb']} KiB during a sustained run"
+                )
+        integrity, malformed = _summary_problems("worker:legacy", "sustained", sustained)
+        scope_reasons("worker:legacy").extend(integrity)
+        insufficient.extend(malformed)
+
+    renderer_paired = report.get("renderer_paired")
+    if not isinstance(renderer_paired, dict):
+        insufficient.append("missing renderer_paired section")
+        renderer_paired = {}
+    for name in REQUIRED_RENDERER_WORKLOADS:
+        entry = renderer_paired.get(name)
+        if not isinstance(entry, dict):
+            insufficient.append(f"missing renderer_paired workload {name}")
+            continue
+        for arm in ("legacy", "adaptive"):
+            data = entry.get(arm)
+            if not isinstance(data, dict):
+                insufficient.append(f"renderer_paired {name}/{arm}: missing arm")
+                continue
+            if data.get("exact_recovery") is not True:
+                renderer.append(f"renderer {name}/{arm}: exact recovery failed")
+            if data.get("visible_meaning_ok") is not True:
+                renderer.append(f"renderer {name}/{arm}: visible meaning changed")
+            if not _finite(data.get("model_visible_bytes")):
+                insufficient.append(f"renderer_paired {name}/{arm}: malformed visible bytes")
+        legacy = entry.get("legacy") or {}
+        adaptive = entry.get("adaptive") or {}
+        if (
+            _finite(legacy.get("model_visible_bytes"))
+            and _finite(adaptive.get("model_visible_bytes"))
+            and adaptive["model_visible_bytes"] > legacy["model_visible_bytes"]
+        ):
+            renderer.append(
+                f"renderer {name}: adaptive grew model-visible bytes "
+                f"({legacy['model_visible_bytes']} -> {adaptive['model_visible_bytes']})"
+            )
+        if entry.get("regression") is not False:
+            renderer.append(f"renderer {name}: regression flag is not false")
+
+    matrix = report.get("renderer_matrix")
+    if not isinstance(matrix, dict):
+        insufficient.append("missing renderer_matrix section")
+        matrix = {}
+    for name in REQUIRED_RENDERER_WORKLOADS:
+        arms = matrix.get(name)
+        if not isinstance(arms, dict):
+            insufficient.append(f"missing renderer_matrix workload {name}")
+            continue
+        for arm_name in REQUIRED_RENDERER_ARMS:
+            summary = arms.get(arm_name)
+            transport_name, _, renderer_name = arm_name.partition(":")
+            integrity, malformed = _summary_problems(
+                f"{transport_name}:{renderer_name}", f"renderer_matrix/{name}", summary
+            )
+            scope_reasons(f"{transport_name}:{renderer_name}").extend(integrity)
+            insufficient.extend(malformed)
+            if (
+                renderer_name == "adaptive"
+                and isinstance(summary, dict)
+                and summary.get("transformed", 0) == 0
+            ):
+                renderer.append(f"renderer {name}/{arm_name}: adaptive lost every eligible result")
+
+    mixed = report.get("mixed_burst")
+    if not isinstance(mixed, dict):
+        insufficient.append("missing mixed_burst section")
+        mixed = {}
+    for scenario in REQUIRED_MIXED_SCENARIOS:
+        summary = mixed.get(scenario)
+        transport_name = scenario.split(":", 1)[0]
+        integrity, malformed = _summary_problems(
+            f"{transport_name}:legacy", f"mixed/{scenario}", summary
+        )
+        if isinstance(summary, dict):
+            if summary.get("probes_ok") != summary.get("probes"):
+                integrity.append(f"mixed/{scenario}: probe after the burst did not succeed")
+            if summary.get("oversized_unchanged") is not True:
+                integrity.append(f"mixed/{scenario}: oversized payload was not left unchanged")
+            if transport_name == "worker" and summary.get("worker_restarts", 1) != 0:
+                integrity.append(f"mixed/{scenario}: worker restarted during the burst")
+        scope_reasons(f"{transport_name}:legacy").extend(integrity)
+        insufficient.extend(malformed)
+
+    tables = report.get("context_tables")
+    if not isinstance(tables, dict):
+        insufficient.append("missing context_tables section")
+    else:
+        if tables.get("all_refs_visible") is not True:
+            renderer.append("context tables: references missing")
+        if tables.get("all_bodies_visible") is not True:
+            renderer.append("context tables: bodies missing")
+        if _finite(tables.get("adaptive_bytes")) and _finite(tables.get("legacy_bytes")):
+            if tables["adaptive_bytes"] > tables["legacy_bytes"]:
+                renderer.append("context tables: adaptive grew model-visible bytes")
+        else:
+            insufficient.append("context tables: malformed byte counts")
+
+    worker_legacy = (
+        insufficient + scope_reasons("oneshot:legacy") + scope_reasons("worker:legacy") + transport
+    )
+    adaptive_oneshot = (
+        insufficient
+        + scope_reasons("oneshot:adaptive")
+        + scope_reasons("oneshot:legacy")
+        + renderer
+    )
+    adaptive_worker = (
+        insufficient
+        + scope_reasons("worker:adaptive")
+        + scope_reasons("worker:legacy")
+        + renderer
+        + transport
+    )
+    combined = (
+        insufficient
+        + [reason for scope in sorted(scoped) for reason in scoped[scope]]
+        + transport
+        + renderer
+    )
+
+    def status(reasons: list[str]) -> dict[str, Any]:
+        if insufficient:
+            state = "insufficient evidence"
+        elif reasons:
+            state = "unqualified"
+        else:
+            state = "qualified"
+        return {"status": state, "reasons": _dedupe(reasons)}
+
+    configurations = {
+        "worker_legacy": status(worker_legacy),
+        "adaptive_oneshot": status(adaptive_oneshot),
+        "adaptive_worker": status(adaptive_worker),
+        "combined": status(combined),
+    }
+    return {
+        "schema_version": QUALIFICATION_SCHEMA_VERSION,
+        "scope": "offline transport, renderer and recovery evidence; no task-quality claim",
+        "configurations": configurations,
+        "reasons": _dedupe(combined),
+        "defaults_changed": False,
+    }
+
+
+def _dedupe(reasons: list[str]) -> list[str]:
+    seen: dict[str, None] = {}
+    for reason in reasons:
+        seen.setdefault(reason, None)
+    return list(seen)
+
+
+def qualification_reasons(report: dict[str, Any], *, quick: bool = False) -> list[str]:
+    """Flattened reasons from the versioned qualification report."""
+    return qualification(report, quick=quick)["reasons"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -608,6 +1195,8 @@ def main(argv: list[str] | None = None) -> int:
     python = sys.executable
     report: dict[str, Any] = {
         "kind": "worker-paired-benchmark",
+        "schema_version": QUALIFICATION_SCHEMA_VERSION,
+        "evidence_kind": "measured",
         "note": "offline; no model request; latency measured through the real TS bridge",
         "invocation": "uv run python benchmarks/worker_paired.py"
         + (f" --pairs {pairs}" if not args.quick else " --quick"),
@@ -634,6 +1223,12 @@ def main(argv: list[str] | None = None) -> int:
         wrapper_log = tmp / "starts.log"
 
         data = workloads(ws)
+        report["renderer_paired"] = _renderer_paired(ws, python, data)
+
+        def intended_for(name: str) -> Callable[[dict[str, Any]], str]:
+            return lambda record: _intended_action(name, record["renderer"])
+
+        cache: dict[str, bytes | None] = {}
         for name, text in data.items():
             if args.only and name != args.only:
                 continue
@@ -646,43 +1241,41 @@ def main(argv: list[str] | None = None) -> int:
             for pair in range(pairs):
                 order = ["oneshot", "worker"] if pair % 2 == 0 else ["worker", "oneshot"]
                 for transport in order:
-                    arms[transport].append(
-                        _run_bridge(
-                            work,
-                            ws,
-                            python,
-                            transport,
-                            inputs,
-                            warmup=1,
-                            concurrency=1,
-                            wrapper_log=wrapper_log,
-                        )
+                    run = _run_bridge(
+                        work,
+                        ws,
+                        python,
+                        transport,
+                        inputs,
+                        warmup=1,
+                        concurrency=1,
+                        wrapper_log=wrapper_log,
+                        phase="sequential",
+                        workload=name,
+                        trial=pair,
                     )
+                    _verify_run(ws, run, inputs, intended_for(name), cache=cache)
+                    arms[transport].append(run)
             summary = {arm: _summarize(_merge(merged)) for arm, merged in arms.items()}
-            for arm_summary in summary.values():
-                _verify_recovery(ws, inputs, arm_summary)
             # Bursts: 8 concurrent requests per group.
-            burst = {
-                transport: _summarize(
-                    _merge(
-                        [
-                            _run_bridge(
-                                work,
-                                ws,
-                                python,
-                                transport,
-                                [text] * burst_requests,
-                                warmup=8 if burst_requests >= 40 else 1,
-                                concurrency=8,
-                                wrapper_log=wrapper_log,
-                            )
-                        ]
-                    )
+            burst: dict[str, Any] = {}
+            for transport in ("oneshot", "worker"):
+                burst_inputs = [text] * burst_requests
+                run = _run_bridge(
+                    work,
+                    ws,
+                    python,
+                    transport,
+                    burst_inputs,
+                    warmup=8 if burst_requests >= 40 else 1,
+                    concurrency=8,
+                    wrapper_log=wrapper_log,
+                    phase="burst",
+                    workload=name,
+                    trial=0,
                 )
-                for transport in ("oneshot", "worker")
-            }
-            for arm_summary in burst.values():
-                _verify_recovery(ws, [text] * burst_requests, arm_summary)
+                _verify_run(ws, run, burst_inputs, intended_for(name), cache=cache)
+                burst[transport] = _summarize(_merge([run]))
             report["workloads"][name] = {"sequential": summary, "burst": burst}
             report["input_bytes"][name] = len(text.encode())
             payload = {
@@ -695,46 +1288,44 @@ def main(argv: list[str] | None = None) -> int:
             }
             report["wire_bytes"][name] = _measure_wire_bytes(ws, python, payload)
 
-        report["renderer_paired"] = _renderer_paired(ws, python, data)
-        for name, entry in report["workloads"].items():
-            expected = report["renderer_paired"][name]["legacy"]["action"] == "transform"
-            for phase in ("sequential", "burst"):
-                for arm_name in ("oneshot", "worker"):
-                    summary = entry[phase][arm_name]
-                    summary["expected_transform"] = expected
-                    summary["unexpected_fallback"] = expected and summary["transformed"] == 0
-        report["renderer_matrix"] = _bridge_renderer_matrix(work, ws, python, data, wrapper_log)
-        report["mixed_burst"] = _mixed_oversized_burst(work, ws, python, data, wrapper_log)
+        report["renderer_matrix"] = _bridge_renderer_matrix(
+            work, ws, python, data, wrapper_log, cache
+        )
+        report["mixed_burst"] = _mixed_oversized_burst(work, ws, python, data, wrapper_log, cache)
         report["context_tables"] = _context_tables(tmp, python)
 
         # Sustained-run leak check: long warm worker run, RSS growth bounded.
+        sustained_inputs = [data["verbose_test_failure"]] * 200
         leak = _run_bridge(
             work,
             ws,
             python,
             "worker",
-            [data["verbose_test_failure"]] * 200,
+            sustained_inputs,
             warmup=0,
             concurrency=1,
             wrapper_log=wrapper_log,
+            phase="sustained",
+            workload="sustained",
+            trial=0,
         )
+        _verify_run(
+            ws,
+            leak,
+            sustained_inputs,
+            intended_for("verbose_test_failure"),
+            cache=cache,
+        )
+        leak_summary = _summarize(_merge([leak]))
         report["sustained_run"] = {
-            "requests": len(leak["latencies"]),
+            **leak_summary,
             "process_starts": leak["process_starts"],
             "peak_rss_kb": leak["peak_rss_kb"],
             "rss_growth_kb": leak["rss_growth_kb"],
-            "p50_ms": round(_percentile(leak["latencies"], 0.50), 2),
-            "p95_ms": round(_percentile(leak["latencies"], 0.95), 2),
         }
 
     # Qualification: promotable defaults only with evidence; never enable here.
-    reasons = qualification_reasons(report, quick=args.quick)
-    report["qualification"] = {
-        "worker": "qualified" if not reasons else "unqualified",
-        "adaptive": "unqualified: opt-in until task-quality evidence exists",
-        "reasons": reasons,
-        "defaults_changed": False,
-    }
+    report["qualification"] = qualification(report, quick=args.quick)
 
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.json:

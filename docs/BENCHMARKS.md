@@ -66,42 +66,44 @@ Terse evaluates token efficiency with matched, apples-to-apples paired runs comp
 
 ## 3. Offline IPC & Renderer Microbenchmark
 
-**Setup:** `uv run python benchmarks/worker_paired.py --pairs 30` on Linux x86_64, Python `3.12.16`, uv `0.13.9`, Bun `1.4.5`, Node `v26.13.1`, fixture seed `1234`, measured at reviewed HEAD `a4c88ae` plus the M09-M16 working diff (`diff_digest a56a1d8de473`). The real TypeScript bridge runs under Bun against the real Python child with identical inputs and policy per arm; arm order alternates every pair. **No model request is made:** these are latency, byte and memory measurements, not task quality or provider savings. Historical figures measured at `c48cca9` are intentionally not mixed into this table; they remain in the repository history.
+**Setup:** `uv run python benchmarks/worker_paired.py --pairs 30` on Linux x86_64 (Intel i5-3320M, 4 threads, 11 GiB RAM), Python `3.12.16`, uv `0.13.9`, Bun `1.4.5`, Node `v26.13.1`, fixture seed `1234`. The same harness revision was measured twice: candidate HEAD `f38976f` plus the M17-M24 working diff (`diff_digest 01173266eaff`) and an isolated worktree at baseline `f38976f` (`diff_digest 3ecac947bdfd`; the worktree only carries the identical benchmark script). Later documentation-only edits change the digest but not any measured code path. The real TypeScript bridge runs under Bun against the real Python child with identical inputs and policy per arm; arm order alternates every pair. **No model request is made:** these are latency, byte and memory measurements, not task quality or provider savings. Historical figures measured at `c48cca9`/`a4c88ae` are intentionally not mixed into this table.
 
-### 3.1 Transport: one-shot vs persistent worker (warm sequential, 30 pairs, 8 workloads)
+### 3.1 Transport: one-shot vs persistent worker (warm sequential, 30 pairs, 8 workloads, candidate)
 
 | Workload | Warm p50 (ms) one-shot → worker | Warm p95 (ms) one-shot → worker | Process starts |
 |---|---|---|---|
-| `short_pass` | `381.86 -> 1.21` | `535.56 -> 4.19` | `600 -> 30` |
-| `verbose_test_failure` | `373.62 -> 20.94` | `496.21 -> 46.49` | `600 -> 30` |
-| `repetitive_rows` | `381.97 -> 11.42` | `513.30 -> 22.95` | `600 -> 30` |
-| `source_snippet` | `293.44 -> 9.52` | `389.04 -> 14.90` | `600 -> 30` |
-| `nested_data` | `252.77 -> 17.79` | `323.68 -> 25.21` | `600 -> 30` |
-| `precision_json` | `248.73 -> 6.75` | `321.68 -> 10.83` | `600 -> 30` |
-| `large_unicode` | `251.49 -> 18.34` | `308.81 -> 28.50` | `300 -> 30` |
-| `near_limit` (~3.5 MiB) | `1,198.54 -> 1,344.97` | `1,624.56 -> 1,747.53` | `90 -> 30` |
+| `short_pass` | `328.98 -> 1.06` | `567.40 -> 3.92` | `600 -> 30` |
+| `verbose_test_failure` | `329.01 -> 19.95` | `413.41 -> 39.36` | `600 -> 30` |
+| `repetitive_rows` | `270.75 -> 6.43` | `397.71 -> 11.39` | `600 -> 30` |
+| `source_snippet` | `276.49 -> 7.64` | `498.13 -> 20.28` | `600 -> 30` |
+| `nested_data` | `269.03 -> 14.14` | `418.79 -> 29.67` | `600 -> 30` |
+| `precision_json` | `260.06 -> 4.48` | `318.86 -> 7.94` | `600 -> 30` |
+| `large_unicode` | `260.22 -> 18.15` | `312.36 -> 31.50` | `300 -> 30` |
+| `near_limit` (~3.5 MiB) | `923.37 -> 859.10` | `1,042.20 -> 1,010.70` | `90 -> 30` |
 
-- **Regression reported:** `near_limit` is the one workload where the worker is slower in warm sequential p50/p95 (`+12.2%` / `+7.6%`, inside the `1.25x` gate). The aggregate still improves, and the gate reports this rather than hiding it.
-- **Bursts (8 concurrent):** warm p50 `verbose_test_failure` `1,588.06 -> 125.24 ms`, `nested_data` `923.19 -> 75.66 ms`, `precision_json` `878.57 -> 22.28 ms`, `near_limit` `4,053.82 -> 1,155.71 ms`.
-- **Sustained run:** `200` requests, `1` process start, p50 `16.44 ms`, p95 `25.77 ms`, peak RSS `68,684 KiB`, RSS growth `1,956 KiB`.
-- **Recovery:** every changed result's unique `blob:` reference recovered to its exact original input in both arms; zero recovery mismatches.
+- **Baseline vs candidate (`near_limit`, the regression under investigation):** baseline `1,251.94 -> 1,259.89 ms` p50 and `1,387.29 -> 1,579.54 ms` p95; candidate `923.37 -> 859.10 ms` p50 and `1,042.20 -> 1,010.70 ms` p95. The worker-vs-one-shot gap at the large payload was `+0.6% / +13.8%` and is now `-7.0% / -3.0%` (worker faster). The one-shot p50 also fell `-26.2%`, matching the profiling below: the cost was in filtering, not in transport.
+- **Profiling (M21, uninstrumented final timings kept separate):** feeding a 3.5 MiB frame in 4 KiB chunks took `160.66 ms` before and `20.20 ms` after resuming `FrameSplitter` scans where the previous read stopped; at the worker's 64 KiB read size `19.49 -> 15.37 ms`. `filter_tool_output` on the same payload took `503 ms` before and `102 ms` after prefilters that preserve every `looks_sensitive` verdict and skip non-summary lines in the pytest scan. A `cProfile` of the remaining time attributes it to snapshot/storage work and ordinary filtering, not frame parsing.
+- **Small workloads are host-noisy:** the one-shot arm varies run to run (for example `short_pass` p50 `254.02 -> 328.98 ms` between the two revisions, with the worker at `1.06 ms`). No claim is made from those deltas; they cannot flatter the gate because a slower one-shot baseline makes the p95 ratio easier, not harder.
+- **Bursts (8 concurrent, candidate):** warm p50 `verbose_test_failure` `1,086.44 -> 98.21 ms`, `nested_data` `934.56 -> 53.19 ms`, `precision_json` `947.50 -> 26.99 ms`, `near_limit` `3,033.51 -> 1,278.15 ms`.
+- **Sustained run:** `200` requests, `1` process start, p50 `15.35 ms`, p95 `21.57 ms`, peak RSS `69,808 KiB`, RSS growth `1,852 KiB`.
+- **Per-request attribution:** every measured request carries a unique key (`run`, `phase`, `workload`, `trial`, `hook`, `transport`, `renderer`, `ordinal`) assigned before dispatch; counts reconcile exactly (`570/570`, `270/270`, `60/60` unique keys per arm), with zero duplicate or absent IDs. Each changed result's marker was recovered and compared to **that request's** original bytes; zero recovery mismatches. Pass-through results were compared exactly. Warm-ups are recorded separately and excluded from the percentiles.
 - **Exact wire bytes** (stdin + stdout, measured on the Python pipes): worker is smaller whenever a request reduces or carries a large payload (`near_limit` `7,175,248 -> 3,587,854 B`, `nested_data` `37,720 -> 19,090 B`, `precision_json` `18,626 -> 9,543 B`), and slightly larger on tiny pass-throughs because of the ready/shutdown frames (`short_pass` `273 -> 364 B`, `verbose_test_failure` `1,873 -> 2,026 B`).
 
-**Qualification thresholds (unchanged, documented):** a candidate stays unqualified when there is no warm p50 latency improvement, when any workload's worker p95 exceeds one-shot by more than `1.25x`, when the worker fallback rate exceeds one-shot by more than `0.05`, when a sustained run shows more than `2` worker process starts or more than `30,000 KiB` RSS growth. A `--quick` run can never qualify a default. The gate additionally rejects any recovery mismatch, any missing verified recovery where a result changed, any unexpected fallback on an eligible workload, any adaptive arm that loses every eligible result, and any mixed oversized/normal burst that loses a normal result. The gate is itself tested with injected bad results in `tests/test_benchmark_qualification.py`.
+**Qualification (schema v2):** the gate consumes a versioned report plus a manifest of required workloads, phases, arms, renderer scenarios, mixed-burst orders and sustained requests. It requires unique request IDs, reconciled counts, finite metrics, complete arm coverage and measured (never synthetic-only) evidence, and it keeps separate statuses for worker-with-legacy, adaptive on one-shot, adaptive on worker and the combined configuration. A configuration stays unqualified when there is no warm p50 latency improvement, when any workload's worker p95 exceeds one-shot by more than `1.25x`, when the worker fallback rate exceeds one-shot by more than `0.05`, when a sustained run shows more than `2` worker process starts or more than `30,000 KiB` RSS growth, or when a request shows a recovery mismatch, an unverified transform, a lost expected transform, changed visible meaning or a workspace/ownership mismatch. Missing evidence is `insufficient evidence`, never a pass, and old aggregate-only reports cannot be promoted retroactively. Boundary and mutation tests start from a complete passing report and corrupt one field per test (`tests/test_benchmark_qualification.py`).
 
-**Result:** the worker passes the gate (`qualified`, no reasons) yet remains **opt-in** (`transport: "worker"`); defaults are unchanged.
+**Result:** all four configurations pass on the candidate (`qualified`, no reasons), but defaults are unchanged: the worker stays **opt-in** (`transport: "worker"`) and adaptive rendering stays **opt-in** (`adaptiveRendering: true` / `--adaptive-rendering`) pending credible task-quality and cost evidence.
 
-### 3.2 Renderer: legacy vs adaptive (transport fixed to one-shot CLI)
+### 3.2 Renderer: legacy vs adaptive
 
-| Workload | Model-visible bytes legacy → adaptive | Estimated tokens legacy → adaptive | Exact recovery |
-|---|---|---|---|
-| `nested_data` | `16,131 -> 9,509` (`-6,622`) | `4,033 -> 2,378` (`-1,655`) | `true` |
-| `precision_json` | `8,388 -> 4,413` (`-3,975`) | `2,097 -> 1,104` (`-993`) | `true` |
-| all other workloads | unchanged | unchanged | `true` |
+| Workload | Model-visible bytes legacy → adaptive | Estimated tokens legacy → adaptive | Exact recovery | Visible meaning |
+|---|---|---|---|---|
+| `nested_data` | `16,131 -> 9,509` (`-6,622`) | `4,033 -> 2,378` (`-1,655`) | `true` | `true` |
+| `precision_json` | `8,388 -> 4,413` (`-3,975`) | `2,097 -> 1,104` (`-993`) | `true` | `true` |
+| all other workloads | unchanged | unchanged | `true` | `true` |
 
-No workload regressed. Through the real bridge (V1/V2 hook, both transports) the four transport/renderer combinations agree: `nested_data` `64,524 -> 38,036 B` and `precision_json` `33,552 -> 17,652 B` for the adaptive arm, with verified recovery and no recovery failures. A real context producer (40 indexed files) renders `12,238 -> 10,505 B` (`3,060 -> 2,627` estimated tokens) with every ref and body still visible. Adaptive stays **opt-in** (`adaptiveRendering: true` / `--adaptive-rendering`): a byte/token win is not evidence of task quality, so no default changes.
+No workload regressed. Through the real bridge (V1/V2 hook, both transports) the four transport/renderer combinations agree: `nested_data` `64,524 -> 38,036 B` and `precision_json` `33,552 -> 17,652 B` for the adaptive arm, with `4/4` per-request recoveries verified and no recovery failures. A real context producer (40 indexed files) renders `12,238 -> 10,505 B` (`3,060 -> 2,627` estimated tokens) with every ref and body still visible. The byte figures are UTF-8 bytes and the token figures are explicitly `bytes/4` estimates; no approved tokenizer is bundled, so exact tokenizer counts and provider usage remain unavailable offline.
 
-A mixed oversized/normal burst (one 9 MiB request beside three normal ones) transforms exactly the three normal results, leaves the oversized result unchanged, and recovers exactly - on both transports.
+A mixed oversized/normal burst (one 9 MiB request beside three normal ones, in both orders) transforms every normal result, leaves the oversized result unchanged, verifies each recovery, and lets a follow-up probe succeed - on both transports, with no worker restart.
 
 ---
 
@@ -111,4 +113,4 @@ A mixed oversized/normal burst (one 9 MiB request beside three normal ones) tran
 - **Fixture-verified only:** Native `/v1/messages`, `/v1/responses`, Claude Code, and Codex paths are verified against mock transports, official SDK suites, and loopback TCP tests rather than live paid API runs.
 - **Offline microbenchmark:** Run `uv run python benchmarks/eval_paired.py --compiler-microbench` to check exact byte reduction ratios and recovery fidelity with no model API calls.
 - **Offline IPC/renderer benchmark:** Run `uv run python benchmarks/worker_paired.py` (real TypeScript bridge + real Python child; `--pairs N`, `--quick`) to reproduce the transport and renderer numbers above. No model is called.
-- **Prepared live evaluation (never run automatically):** `uv run python benchmarks/adaptive_live_eval.py --dry-run --json` validates the legacy-vs-adaptive paired configuration and accounting offline; a real run needs `TERSE_LIVE_EVAL=1` plus `TERSE_EVAL_MODEL` and is not executed by this harness. Provider savings and task quality stay **unverified** until such an authorized run exists.
+- **Prepared live evaluation (never run automatically):** `uv run python benchmarks/adaptive_live_eval.py --dry-run --json` validates the legacy-vs-adaptive paired configuration and accounting offline. A real run additionally needs `--tasks <manifest.json>`, `TERSE_LIVE_EVAL=1`, `TERSE_EVAL_MODEL` and positive `TERSE_EVAL_MAX_TOKENS` / `TERSE_EVAL_MAX_WALL_SECONDS`; without all of them it refuses before any subprocess or network call. This run was offline: no model was called, and provider savings and task quality remain **unverified** until such an authorized run exists.
