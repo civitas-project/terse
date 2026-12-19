@@ -2551,6 +2551,42 @@ def _resume_ledger_problems(
     return problems
 
 
+def _parse_attempts_budget(
+    attempts_raw: Any,
+) -> tuple[list[str], int, int, float]:
+    """Validate and sum attempt records, returning (problems, requests, starts, wall)."""
+    if attempts_raw is None:
+        return [], 0, 0, 0.0
+    if not isinstance(attempts_raw, list):
+        return ["budget attempts section is malformed"], 0, 0, 0.0
+    problems: list[str] = []
+    requests = 0
+    starts = 0
+    wall = 0.0
+    seen_attempts: set[tuple[Any, Any, Any, Any]] = set()
+    for attempt in attempts_raw:
+        if not isinstance(attempt, dict):
+            problems.append("budget attempt entry is malformed")
+            continue
+        attempt_key = _attempt_key(attempt)
+        if attempt_key is None:
+            problems.append("budget attempt identity is malformed")
+            continue
+        if attempt_key in seen_attempts:
+            problems.append(f"duplicate attempt record: {attempt_key}")
+        seen_attempts.add(attempt_key)
+        req = attempt.get("requests")
+        st = attempt.get("process_starts")
+        ws = attempt.get("wall_s", 0.0)
+        if not _count(req) or not _count(st) or not _finite_number(ws) or ws < 0:
+            problems.append("budget attempt counters are malformed")
+            continue
+        requests += req
+        starts += st
+        wall += ws
+    return problems, requests, starts, wall
+
+
 def _budget_problems(
     evidence: dict[str, Any], policy: dict[str, Any], blocks: dict[str, Any]
 ) -> list[str]:
@@ -2597,32 +2633,13 @@ def _budget_problems(
                 requests += arm.get("requests", 0) + arm.get("warmup_requests", 0)
                 starts += arm.get("process_starts", 0)
                 wall += arm.get("wall_s", 0.0)
-    attempts_raw = evidence.get("attempts")
-    if attempts_raw is not None:
-        if not isinstance(attempts_raw, list):
-            problems.append("budget attempts section is malformed")
-        else:
-            seen_attempts: set[tuple[Any, Any, Any, Any]] = set()
-            for attempt in attempts_raw:
-                if not isinstance(attempt, dict):
-                    problems.append("budget attempt entry is malformed")
-                    continue
-                attempt_key = _attempt_key(attempt)
-                if attempt_key is None:
-                    problems.append("budget attempt identity is malformed")
-                    continue
-                if attempt_key in seen_attempts:
-                    problems.append(f"duplicate attempt record: {attempt_key}")
-                seen_attempts.add(attempt_key)
-                req = attempt.get("requests")
-                st = attempt.get("process_starts")
-                ws = attempt.get("wall_s", 0.0)
-                if not _count(req) or not _count(st) or not _finite_number(ws) or ws < 0:
-                    problems.append("budget attempt counters are malformed")
-                    continue
-                requests += req
-                starts += st
-                wall += ws
+    attempt_problems, attempt_req, attempt_starts, attempt_wall = _parse_attempts_budget(
+        evidence.get("attempts")
+    )
+    problems.extend(attempt_problems)
+    requests += attempt_req
+    starts += attempt_starts
+    wall += attempt_wall
     if used.get("blocks") != total_blocks:
         problems.append(
             f"budget blocks {used.get('blocks')!r} do not match raw blocks {total_blocks}"
@@ -2638,6 +2655,58 @@ def _budget_problems(
     if not _finite_number(used.get("wall_seconds")) or used["wall_seconds"] + 1e-9 < wall:
         problems.append("budget wall_seconds is below the measured arm wall time")
     return problems
+
+
+def _resolve_reused_cell(
+    cell: str,
+    workload: str,
+    entry: dict[str, Any],
+    raw: list[dict[str, Any]],
+    policy: dict[str, Any],
+    evidence: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Verify and recompute a tentatively reused cell, returning (cell_result, problems)."""
+    metric = _split_cell(cell)[1]
+    source_raw = entry.get("source_blocks") if isinstance(entry.get("source_blocks"), list) else raw
+    if not source_raw:
+        return (
+            {
+                "status": "UNPROVEN",
+                "reason": "reused evidence source could not be verified",
+                "reused": True,
+            },
+            [f"{cell}: reused evidence source could not be verified"],
+        )
+    source_problems = _blocks_problems(source_raw)
+    if source_problems:
+        return (
+            {
+                "status": "UNPROVEN",
+                "reason": "malformed raw blocks",
+                "reused": True,
+            },
+            [f"{workload}: {problem}" for problem in source_problems],
+        )
+    reuse_error = _verify_reused_cell(cell, workload, entry, source_raw, policy, evidence)
+    if reuse_error is not None:
+        return (
+            {
+                "status": "UNPROVEN",
+                "reason": reuse_error,
+                "reused": True,
+            },
+            [f"{cell}: {reuse_error}"],
+        )
+    parsed_source = _parse_blocks(source_raw)
+    recomputed_reuse = _cell_status(
+        metric,
+        parsed_source,
+        policy["error_allocation"][cell],
+        policy["baseline"],
+        policy["candidate"],
+    )
+    recomputed_reuse["reused"] = True
+    return recomputed_reuse, []
 
 
 def _verify_reused_cell(
@@ -2726,46 +2795,11 @@ def _sequential_performance(
                 remaining_supported.append(cell)
 
         for cell, entry in reused_cells.items():
-            metric = _split_cell(cell)[1]
-            source_raw = (
-                entry.get("source_blocks") if isinstance(entry.get("source_blocks"), list) else raw
+            cell_result, reuse_problems = _resolve_reused_cell(
+                cell, workload, entry, raw, policy, evidence
             )
-            if not source_raw:
-                problems.append(f"{cell}: reused evidence source could not be verified")
-                cells[cell] = {
-                    "status": "UNPROVEN",
-                    "reason": "reused evidence source could not be verified",
-                    "reused": True,
-                }
-                continue
-            source_problems = _blocks_problems(source_raw)
-            if source_problems:
-                problems.extend(f"{workload}: {problem}" for problem in source_problems)
-                cells[cell] = {
-                    "status": "UNPROVEN",
-                    "reason": "malformed raw blocks",
-                    "reused": True,
-                }
-                continue
-            reuse_error = _verify_reused_cell(cell, workload, entry, source_raw, policy, evidence)
-            if reuse_error is not None:
-                problems.append(f"{cell}: {reuse_error}")
-                cells[cell] = {
-                    "status": "UNPROVEN",
-                    "reason": reuse_error,
-                    "reused": True,
-                }
-                continue
-            parsed_source = _parse_blocks(source_raw)
-            recomputed_reuse = _cell_status(
-                metric,
-                parsed_source,
-                policy["error_allocation"][cell],
-                policy["baseline"],
-                policy["candidate"],
-            )
-            recomputed_reuse["reused"] = True
-            cells[cell] = recomputed_reuse
+            problems.extend(reuse_problems)
+            cells[cell] = cell_result
 
         if not remaining_supported:
             continue
@@ -3394,6 +3428,60 @@ def _collect_smoke(
     }
 
 
+def _parse_resume_state(
+    resume: dict[str, Any],
+    policy: dict[str, Any],
+    caps: dict[str, Any],
+) -> tuple[
+    dict[str, Any],
+    dict[str, list[dict[str, Any]]],
+    dict[str, dict[str, Any]],
+    list[dict[str, Any]],
+    list[str],
+    list[dict[str, Any]],
+]:
+    """Validate and extract resumed checkpoint state, distinguishing terminal zero-work."""
+    resumed_budget = resume.get("budget")
+    if not isinstance(resumed_budget, dict) or not isinstance(resumed_budget.get("used"), dict):
+        raise ValueError("invalid resumed budget section")
+    resumed_used = resumed_budget["used"]
+    for key in ("blocks", "requests", "process_starts"):
+        val = resumed_used.get(key)
+        if not _count(val):
+            raise ValueError(f"invalid resumed budget counter {key}: {val!r}")
+    wall_val = resumed_used.get("wall_seconds")
+    if not _finite_number(wall_val) or wall_val < 0:
+        raise ValueError(f"invalid resumed budget counter wall_seconds: {wall_val!r}")
+    blocks = {name: list(raw) for name, raw in (resume.get("blocks") or {}).items()}
+    cells = {name: dict(entries) for name, entries in (resume.get("cells") or {}).items()}
+    reuse = list(resume.get("reuse") or [])
+    failures = list(resume.get("failures") or [])
+    attempts = list(resume.get("attempts") or [])
+    total_resumed_blocks = sum(len(v) for v in blocks.values())
+    if resumed_used["blocks"] != total_resumed_blocks:
+        raise ValueError(
+            f"inconsistent resumed blocks: {resumed_used['blocks']} != {total_resumed_blocks}"
+        )
+    resume_errors = _budget_problems(resume, policy, blocks)
+    if resume_errors:
+        raise ValueError(f"invalid resumed checkpoint: {'; '.join(resume_errors)}")
+    max_wall = float(caps["max_wall_seconds"])
+    used_wall = float(resumed_used["wall_seconds"])
+    is_minimal_terminal = (
+        resumed_used["blocks"] == 0
+        and resumed_used["requests"] == 0
+        and resumed_used["process_starts"] == 0
+        and total_resumed_blocks == 0
+        and not attempts
+        and used_wall >= max_wall
+    )
+    if not is_minimal_terminal:
+        ledger_errors = _resume_ledger_problems(resume, policy, blocks)
+        if ledger_errors:
+            raise ValueError(f"invalid resumed alpha_ledger: {'; '.join(ledger_errors)}")
+    return dict(resumed_used), blocks, cells, reuse, failures, attempts
+
+
 def _settle_arm_attempt(
     budget: dict[str, Any],
     attempts: list[dict[str, Any]],
@@ -3470,45 +3558,9 @@ def _collect_sequential(
     failures: list[str] = []
     attempts: list[dict[str, Any]] = []
     if resume is not None:
-        resumed_budget = resume.get("budget")
-        if not isinstance(resumed_budget, dict) or not isinstance(resumed_budget.get("used"), dict):
-            raise ValueError("invalid resumed budget section")
-        resumed_used = resumed_budget["used"]
-        for key in ("blocks", "requests", "process_starts"):
-            val = resumed_used.get(key)
-            if not _count(val):
-                raise ValueError(f"invalid resumed budget counter {key}: {val!r}")
-        wall_val = resumed_used.get("wall_seconds")
-        if not _finite_number(wall_val) or wall_val < 0:
-            raise ValueError(f"invalid resumed budget counter wall_seconds: {wall_val!r}")
-        budget["used"] = dict(resumed_used)
-        blocks = {name: list(raw) for name, raw in (resume.get("blocks") or {}).items()}
-        cells = {name: dict(entries) for name, entries in (resume.get("cells") or {}).items()}
-        reuse = list(resume.get("reuse") or [])
-        failures = list(resume.get("failures") or [])
-        attempts = list(resume.get("attempts") or [])
-        total_resumed_blocks = sum(len(v) for v in blocks.values())
-        if resumed_used["blocks"] != total_resumed_blocks:
-            raise ValueError(
-                f"inconsistent resumed blocks: {resumed_used['blocks']} != {total_resumed_blocks}"
-            )
-        resume_errors = _budget_problems(resume, policy, blocks)
-        if resume_errors:
-            raise ValueError(f"invalid resumed checkpoint: {'; '.join(resume_errors)}")
-        max_wall = float(caps["max_wall_seconds"])
-        used_wall = float(resumed_used["wall_seconds"])
-        is_minimal_terminal = (
-            resumed_used["blocks"] == 0
-            and resumed_used["requests"] == 0
-            and resumed_used["process_starts"] == 0
-            and total_resumed_blocks == 0
-            and not attempts
-            and used_wall >= max_wall
+        budget["used"], blocks, cells, reuse, failures, attempts = _parse_resume_state(
+            resume, policy, caps
         )
-        if not is_minimal_terminal:
-            ledger_errors = _resume_ledger_problems(resume, policy, blocks)
-            if ledger_errors:
-                raise ValueError(f"invalid resumed alpha_ledger: {'; '.join(ledger_errors)}")
     max_wall = float(caps["max_wall_seconds"])
     used_wall = float(budget["used"]["wall_seconds"])
     remaining_wall = max(0.0, max_wall - used_wall)
