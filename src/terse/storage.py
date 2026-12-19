@@ -1433,23 +1433,6 @@ class WorkspaceStore:
             rows = conn.execute("SELECT * FROM capabilities ORDER BY harness, operation").fetchall()
         return [dict(row) for row in rows]
 
-    @staticmethod
-    def _clear_dir_contents(dir_fd: int) -> None:
-        """Recursively delete contents dirfd-relatively; never follow links."""
-        for name in os.listdir(dir_fd):
-            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            if stat_module.S_ISDIR(st.st_mode):
-                child_fd = os.open(name, WorkspaceStore._DIR_FLAGS, dir_fd=dir_fd)
-                try:
-                    WorkspaceStore._clear_dir_contents(child_fd)
-                finally:
-                    os.close(child_fd)
-                os.rmdir(name, dir_fd=dir_fd)
-            else:
-                # Regular files and symlinks alike: unlink removes the name
-                # itself, never a link target.
-                os.unlink(name, dir_fd=dir_fd)
-
     def clear_all(self) -> None:
         """Remove only state this store provably owns.
 
@@ -1463,8 +1446,8 @@ class WorkspaceStore:
         self._fts_ok = None  # the FTS tables are gone with the database
         if self._custom_db:
             self._clear_custom_state()
-        else:
-            self._clear_default_state()
+            return
+        self._clear_default_state()
 
     def _clear_custom_state(self) -> None:
         anchor, parts = self._anchor_parts()
@@ -1476,8 +1459,9 @@ class WorkspaceStore:
             raise CorruptStoreError(f"symlinked state path refused: {exc}") from exc
         try:
             self._verify_db_files(state_fd)
-            self._clear_owned_blob_root()
-            for suffix in ("", "-wal", "-shm", "-journal"):
+            owned = self._read_custom_owned_digests(state_fd)
+            self._clear_owned_blob_root(owned)
+            for suffix in ("-wal", "-shm", "-journal", ""):
                 name = self.db_path.name + suffix
                 try:
                     st = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
@@ -1491,6 +1475,23 @@ class WorkspaceStore:
                     os.unlink(name, dir_fd=state_fd)
         finally:
             os.close(state_fd)
+
+    def _read_custom_owned_digests(self, state_fd: int) -> set[str]:
+        """Return digests proven owned by this custom database, or empty set."""
+        try:
+            st = os.stat(self.db_path.name, dir_fd=state_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return set()
+        except OSError as exc:
+            raise CorruptStoreError(f"unverifiable state database: {exc}") from exc
+        if not stat_module.S_ISREG(st.st_mode):
+            return set()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                return self._owned_digests(conn)
+            finally:
+                conn.rollback()
 
     def _clear_default_state(self) -> None:
         anchor = self.root
@@ -1661,11 +1662,7 @@ class WorkspaceStore:
     def _reclaim_shared_blobs(
         self, state_fd: int, owned: set[str], claims: set[str] | None
     ) -> None:
-        """Unlink shared shards proven owned and not claimed by a sibling.
-
-        `claims` is None when sibling ownership is ambiguous: nothing is
-        deleted in that case, because a parent path never proves ownership.
-        """
+        """Unlink shared shards proven owned and not claimed by a sibling."""
         try:
             blobs_fd = os.open("blobs", self._DIR_FLAGS, dir_fd=state_fd)
         except FileNotFoundError:
@@ -1673,47 +1670,62 @@ class WorkspaceStore:
         except OSError as exc:
             raise CorruptStoreError(f"symlinked blob root refused: {exc}") from exc
         try:
-            for prefix in sorted(os.listdir(blobs_fd)):
-                if len(prefix) != 2 or any(c not in "0123456789abcdef" for c in prefix):
-                    continue
-                try:
-                    st = os.stat(prefix, dir_fd=blobs_fd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if not stat_module.S_ISDIR(st.st_mode):
-                    if stat_module.S_ISLNK(st.st_mode):
-                        raise CorruptStoreError(f"symlinked blob shard refused: {prefix}")
-                    continue
-                try:
-                    sub_fd = os.open(prefix, self._DIR_FLAGS, dir_fd=blobs_fd)
-                except OSError as exc:
-                    raise CorruptStoreError(f"symlinked blob shard refused: {prefix}") from exc
-                try:
-                    for name in sorted(os.listdir(sub_fd)):
-                        if name not in owned:
-                            continue
-                        if claims is not None and name in claims:
-                            continue
-                        if len(name) != 64 or not name.startswith(prefix):
-                            continue
-                        try:
-                            fst = os.stat(name, dir_fd=sub_fd, follow_symlinks=False)
-                        except OSError:
-                            continue
-                        if not stat_module.S_ISREG(fst.st_mode):
-                            continue
-                        os.unlink(name, dir_fd=sub_fd)
-                finally:
-                    os.close(sub_fd)
-                with suppress(OSError):
-                    os.rmdir(prefix, dir_fd=blobs_fd)
+            self._reclaim_blobs_in_dir(blobs_fd, owned, claims)
         finally:
             os.close(blobs_fd)
         with suppress(OSError):
             os.rmdir("blobs", dir_fd=state_fd)
 
-    def _clear_owned_blob_root(self) -> None:
-        """Remove this database's blob namespace only; never a shared one."""
+    def _reclaim_blobs_in_dir(
+        self, blobs_fd: int, owned: set[str], claims: set[str] | None
+    ) -> None:
+        """Unlink shards in blobs_fd proven owned and not claimed by a sibling.
+
+        `claims` is None when sibling ownership is ambiguous: nothing is
+        deleted in that case, because a parent path never proves ownership.
+        """
+        if not owned or claims is None:
+            return
+        for prefix in sorted(os.listdir(blobs_fd)):
+            if len(prefix) != 2 or any(c not in "0123456789abcdef" for c in prefix):
+                continue
+            try:
+                st = os.stat(prefix, dir_fd=blobs_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat_module.S_ISDIR(st.st_mode):
+                if stat_module.S_ISLNK(st.st_mode):
+                    raise CorruptStoreError(f"symlinked blob shard refused: {prefix}")
+                continue
+            try:
+                sub_fd = os.open(prefix, self._DIR_FLAGS, dir_fd=blobs_fd)
+            except OSError as exc:
+                raise CorruptStoreError(f"symlinked blob shard refused: {prefix}") from exc
+            try:
+                for name in sorted(os.listdir(sub_fd)):
+                    is_temp = name.startswith(".tmp-")
+                    is_owned_blob = (
+                        len(name) == 64
+                        and name.startswith(prefix)
+                        and name in owned
+                        and name not in claims
+                    )
+                    if not is_temp and not is_owned_blob:
+                        continue
+                    try:
+                        fst = os.stat(name, dir_fd=sub_fd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat_module.S_ISREG(fst.st_mode):
+                        continue
+                    os.unlink(name, dir_fd=sub_fd)
+            finally:
+                os.close(sub_fd)
+            with suppress(OSError):
+                os.rmdir(prefix, dir_fd=blobs_fd)
+
+    def _clear_owned_blob_root(self, owned: set[str]) -> None:
+        """Remove only blobs this database provably owns; preserve all else."""
         anchor, parts = self._blob_root_parts()
         try:
             parent_fd = self._open_contained_dir(anchor, parts[:-1], create=False)
@@ -1730,22 +1742,21 @@ class WorkspaceStore:
                 raise CorruptStoreError(f"symlinked blob namespace refused: {parts[-1]}") from exc
             if fd >= 0:
                 try:
-                    self._clear_dir_contents(fd)
+                    self._reclaim_blobs_in_dir(fd, owned, set())
                 finally:
                     os.close(fd)
                 with suppress(OSError):
                     os.rmdir(parts[-1], dir_fd=parent_fd)
         finally:
             os.close(parent_fd)
-        # Remove the container only when it is empty; a legacy shard or an
-        # unrelated file keeps it (and is never touched).
-        if len(parts) >= 2:
-            try:
-                anchor_fd = os.open(anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            except OSError:
-                return
-            try:
-                with suppress(OSError):
-                    os.rmdir(parts[0], dir_fd=anchor_fd)
-            finally:
-                os.close(anchor_fd)
+        if len(parts) < 2:
+            return
+        try:
+            anchor_fd = os.open(anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError:
+            return
+        try:
+            with suppress(OSError):
+                os.rmdir(parts[0], dir_fd=anchor_fd)
+        finally:
+            os.close(anchor_fd)

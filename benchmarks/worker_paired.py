@@ -1958,11 +1958,12 @@ def _cell_status(
         delta = alpha_share * _spend_fraction(look)
         spent += delta
         if metric in METRIC_QUANTILE:
+            arm_delta = delta / 2.0
             bisect.insort(base_sorted, block.samples[baseline][block.representative])
             bisect.insort(cand_sorted, block.samples[candidate][block.representative])
             quantile = METRIC_QUANTILE[metric]
-            base_low, base_high = _dkw_from_sorted(base_sorted, quantile, delta)
-            cand_low, cand_high = _dkw_from_sorted(cand_sorted, quantile, delta)
+            base_low, base_high = _dkw_from_sorted(base_sorted, quantile, arm_delta)
+            cand_low, cand_high = _dkw_from_sorted(cand_sorted, quantile, arm_delta)
             if base_high is None or cand_high is None:
                 lower = upper = None
             elif metric == "p50_delta":
@@ -2010,12 +2011,12 @@ def _minimum_blocks_for_finite_p95(alpha_share: float) -> int | None:
     """
     count = 1
     while count < 10_000_000:
-        delta = alpha_share * _spend_fraction(count)
-        epsilon = math.sqrt(math.log(2.0 / delta) / (2.0 * count))
+        arm_delta = (alpha_share * _spend_fraction(count)) / 2.0
+        epsilon = math.sqrt(math.log(2.0 / arm_delta) / (2.0 * count))
         if epsilon < 1.0 - METRIC_QUANTILE["p95_ratio"]:
             return count
         needed = math.ceil(
-            math.log(2.0 / delta) / (2.0 * (1.0 - METRIC_QUANTILE["p95_ratio"]) ** 2)
+            math.log(2.0 / arm_delta) / (2.0 * (1.0 - METRIC_QUANTILE["p95_ratio"]) ** 2)
         )
         count = max(count + 1, needed)
     return None
@@ -3084,18 +3085,24 @@ def _collect_sequential(
         "used": {"blocks": 0, "requests": 0, "process_starts": 0, "wall_seconds": 0.0},
         "deadline_seconds": caps["max_wall_seconds"],
     }
-    budget["deadline"] = time.monotonic() + caps["max_wall_seconds"]
     blocks: dict[str, list[dict[str, Any]]] = {}
     cells: dict[str, dict[str, Any]] = {}
     reuse: list[dict[str, Any]] = []
     stop: dict[str, str] = {}
     failures: list[str] = []
     if resume is not None:
-        budget["used"] = dict(resume["budget"]["used"])
+        resumed_used = resume["budget"]["used"]
+        for key in ("blocks", "requests", "process_starts", "wall_seconds"):
+            val = resumed_used.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
+                raise ValueError(f"invalid resumed budget counter {key}: {val!r}")
+        budget["used"] = dict(resumed_used)
         blocks = {name: list(raw) for name, raw in (resume.get("blocks") or {}).items()}
         cells = {name: dict(entries) for name, entries in (resume.get("cells") or {}).items()}
         reuse = list(resume.get("reuse") or [])
         failures = list(resume.get("failures") or [])
+    remaining_wall = max(0.0, float(caps["max_wall_seconds"]) - float(budget["used"]["wall_seconds"]))
+    budget["deadline"] = time.monotonic() + remaining_wall
 
     for workload in REQUIRED_WORKLOADS:
         supported = [cell for cell in policy["supported_cells"] if _split_cell(cell)[0] == workload]
@@ -3190,6 +3197,18 @@ def _collect_sequential(
             arms: dict[str, Any] = {}
             aborted = None
             for transport in order:
+                arm_requests = 1 + per_run
+                arm_starts = 2 + per_run
+                arm_stop = _budget_stop(budget, arm_requests, arm_starts)
+                if arm_stop:
+                    aborted = f"{transport}: {arm_stop}"
+                    break
+                remaining = budget["deadline"] - time.monotonic()
+                if remaining <= 0.0:
+                    aborted = f"{transport}: monotonic deadline reached"
+                    break
+                arm_start = time.monotonic()
+                run: dict[str, Any] | None = None
                 try:
                     run = _run_bridge(
                         work,
@@ -3203,7 +3222,7 @@ def _collect_sequential(
                         phase="sequential",
                         workload=workload,
                         trial=index,
-                        timeout=max(1.0, min(600.0, budget["deadline"] - time.monotonic())),
+                        timeout=min(600.0, remaining),
                     )
                     _verify_run(
                         ws,
@@ -3215,6 +3234,14 @@ def _collect_sequential(
                 except Exception as error:  # noqa: BLE001 - retained as a hard stop
                     aborted = f"{transport}: {error}"
                     break
+                finally:
+                    budget["used"]["wall_seconds"] += max(0.0, time.monotonic() - arm_start)
+                    if run is not None:
+                        budget["used"]["requests"] += len(run.get("records", []))
+                        budget["used"]["process_starts"] += int(run.get("process_starts", arm_starts))
+                    else:
+                        budget["used"]["requests"] += arm_requests
+                        budget["used"]["process_starts"] += arm_starts
                 records = [record for record in run["records"] if not record.get("warmup")]
                 arms[transport] = {
                     "samples": [record["latencyMs"] for record in records],

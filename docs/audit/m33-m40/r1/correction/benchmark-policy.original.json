@@ -1,0 +1,109 @@
+{
+  "assumptions": [
+    "matched blocks are independent and identically distributed",
+    "one predeclared representative request per block preserves the request-level estimand",
+    "calls inside one warm process are correlated and are never treated as independent replicates",
+    "fallback block differences are bounded in [-1, 1] with equal exposure"
+  ],
+  "baseline": "oneshot",
+  "candidate": "worker",
+  "cost_caps": {
+    "max_blocks_per_cell": 120,
+    "max_process_starts": 6000,
+    "max_requests": 20000,
+    "max_wall_seconds": 900
+  },
+  "decision_owner": "Dzulkifli Anwar (@dzul-x64), R1 operator",
+  "environment_controls": {
+    "TERSE_LIVE_EVAL": "unset"
+  },
+  "error_allocation": {
+    "large_unicode/fallback_delta": 0.002083333333333333,
+    "large_unicode/p50_delta": 0.002083333333333333,
+    "large_unicode/p95_ratio": 0.002083333333333333,
+    "near_limit/fallback_delta": 0.002083333333333333,
+    "near_limit/p50_delta": 0.002083333333333333,
+    "near_limit/p95_ratio": 0.002083333333333333,
+    "nested_data/fallback_delta": 0.002083333333333333,
+    "nested_data/p50_delta": 0.002083333333333333,
+    "nested_data/p95_ratio": 0.002083333333333333,
+    "precision_json/fallback_delta": 0.002083333333333333,
+    "precision_json/p50_delta": 0.002083333333333333,
+    "precision_json/p95_ratio": 0.002083333333333333,
+    "repetitive_rows/fallback_delta": 0.002083333333333333,
+    "repetitive_rows/p50_delta": 0.002083333333333333,
+    "repetitive_rows/p95_ratio": 0.002083333333333333,
+    "short_pass/fallback_delta": 0.002083333333333333,
+    "short_pass/p50_delta": 0.002083333333333333,
+    "short_pass/p95_ratio": 0.002083333333333333,
+    "source_snippet/fallback_delta": 0.002083333333333333,
+    "source_snippet/p50_delta": 0.002083333333333333,
+    "source_snippet/p95_ratio": 0.002083333333333333,
+    "verbose_test_failure/fallback_delta": 0.002083333333333333,
+    "verbose_test_failure/p50_delta": 0.002083333333333333,
+    "verbose_test_failure/p95_ratio": 0.002083333333333333
+  },
+  "family_alpha": 0.05,
+  "invalidation_keys": [
+    "source",
+    "tests",
+    "bridge",
+    "fixtures",
+    "runtime",
+    "environment",
+    "workloads",
+    "oracle",
+    "configuration",
+    "policy"
+  ],
+  "looks": {
+    "schedule": "every-block",
+    "spending": "alpha/(k*(k+1))"
+  },
+  "method": "dkw-cdf-sequential",
+  "metrics": {
+    "fallback_delta": {
+      "estimand": "difference in unchanged-request rate, candidate minus baseline",
+      "limit": 0.05,
+      "strict": false
+    },
+    "p50_delta": {
+      "estimand": "request-level median latency difference, candidate minus baseline, milliseconds",
+      "limit": 0.0,
+      "strict": true
+    },
+    "p95_ratio": {
+      "estimand": "request-level p95 latency ratio, candidate divided by baseline",
+      "limit": 1.25,
+      "strict": false
+    }
+  },
+  "policy_id": "r1-conservative-dkw-v1",
+  "schema_version": 1,
+  "supported_cells": [
+    "short_pass/p50_delta",
+    "short_pass/p95_ratio",
+    "short_pass/fallback_delta",
+    "verbose_test_failure/p50_delta",
+    "verbose_test_failure/p95_ratio",
+    "verbose_test_failure/fallback_delta",
+    "repetitive_rows/p50_delta",
+    "repetitive_rows/p95_ratio",
+    "repetitive_rows/fallback_delta",
+    "source_snippet/p50_delta",
+    "source_snippet/p95_ratio",
+    "source_snippet/fallback_delta",
+    "nested_data/p50_delta",
+    "nested_data/p95_ratio",
+    "nested_data/fallback_delta",
+    "precision_json/p50_delta",
+    "precision_json/p95_ratio",
+    "precision_json/fallback_delta",
+    "large_unicode/p50_delta",
+    "large_unicode/p95_ratio",
+    "large_unicode/fallback_delta",
+    "near_limit/p50_delta",
+    "near_limit/p95_ratio",
+    "near_limit/fallback_delta"
+  ]
+}

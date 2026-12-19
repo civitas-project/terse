@@ -1,4 +1,6 @@
 {
+  "purpose": "historical-only",
+  "approved": false,
   "assumptions": [
     "matched blocks are independent and identically distributed",
     "one predeclared representative request per block preserves the request-level estimand",
