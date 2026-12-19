@@ -1,0 +1,59 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /home/da578/Documents/Projects/Python/terse-m33-m40/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /home/da578/Documents/Projects/Python/terse-m33-m40
+configfile: pyproject.toml
+plugins: anyio-4.16.0, hypothesis-6.170.33, platformdirs-4.14.9, cov-7.1.0
+collecting ... collected 48 items
+
+tests/test_r1_provenance.py::test_clean_report_is_fresh_for_this_checkout PASSED [  2%]
+tests/test_r1_provenance.py::test_one_field_relabel_is_rejected[revision] PASSED [  4%]
+tests/test_r1_provenance.py::test_one_field_relabel_is_rejected[digest] PASSED [  6%]
+tests/test_r1_provenance.py::test_one_field_relabel_is_rejected[python] PASSED [  8%]
+tests/test_r1_provenance.py::test_one_field_relabel_is_rejected[uv] PASSED [ 10%]
+tests/test_r1_provenance.py::test_one_field_relabel_is_rejected[bun] PASSED [ 12%]
+tests/test_r1_provenance.py::test_one_field_relabel_is_rejected[host] PASSED [ 14%]
+tests/test_r1_provenance.py::test_one_field_relabel_is_rejected[cpu] PASSED [ 16%]
+tests/test_r1_provenance.py::test_one_field_relabel_is_rejected[seed] PASSED [ 18%]
+tests/test_r1_provenance.py::test_one_field_relabel_is_rejected[oracle] PASSED [ 20%]
+tests/test_r1_provenance.py::test_missing_field_is_rejected PASSED       [ 22%]
+tests/test_r1_provenance.py::test_unexpected_field_is_rejected PASSED    [ 25%]
+tests/test_r1_provenance.py::test_wrongly_typed_field_is_rejected PASSED [ 27%]
+tests/test_r1_provenance.py::test_qualification_has_no_optional_digest_bypass PASSED [ 29%]
+tests/test_r1_provenance.py::test_untracked_source_content_is_part_of_the_identity PASSED [ 31%]
+tests/test_r1_provenance.py::test_historical_replay_is_separate_from_fresh_qualification PASSED [ 33%]
+tests/test_r1_provenance.py::test_historical_replay_requires_a_fixture_identity PASSED [ 35%]
+tests/test_benchmark_qualification.py::test_clean_measured_report_qualifies_every_configuration PASSED [ 37%]
+tests/test_benchmark_qualification.py::test_old_report_without_request_evidence_is_incomplete PASSED [ 39%]
+tests/test_benchmark_qualification.py::test_synthetic_only_evidence_is_incomplete PASSED [ 41%]
+tests/test_benchmark_qualification.py::test_quick_run_never_qualifies PASSED [ 43%]
+tests/test_benchmark_qualification.py::test_missing_required_workload_is_incomplete PASSED [ 45%]
+tests/test_benchmark_qualification.py::test_malformed_metric_is_incomplete PASSED [ 47%]
+tests/test_benchmark_qualification.py::test_duplicate_request_ids_block PASSED [ 50%]
+tests/test_benchmark_qualification.py::test_recovery_mismatch_blocks PASSED [ 52%]
+tests/test_benchmark_qualification.py::test_changed_visible_meaning_blocks PASSED [ 54%]
+tests/test_benchmark_qualification.py::test_four_of_five_eligible_burst_calls_block PASSED [ 56%]
+tests/test_benchmark_qualification.py::test_p95_boundary_is_inclusive_then_blocks PASSED [ 58%]
+tests/test_benchmark_qualification.py::test_fallback_boundary_is_inclusive_then_blocks PASSED [ 60%]
+tests/test_benchmark_qualification.py::test_sustained_run_boundaries PASSED [ 62%]
+tests/test_benchmark_qualification.py::test_no_warm_latency_improvement_blocks PASSED [ 64%]
+tests/test_benchmark_qualification.py::test_renderer_exact_recovery_failure_blocks PASSED [ 66%]
+tests/test_benchmark_qualification.py::test_renderer_growth_blocks_and_flags_regression PASSED [ 68%]
+tests/test_benchmark_qualification.py::test_renderer_regression_does_not_disqualify_proven_legacy_path PASSED [ 70%]
+tests/test_benchmark_qualification.py::test_adaptive_matrix_losing_results_blocks PASSED [ 72%]
+tests/test_benchmark_qualification.py::test_context_tables_missing_bodies_or_refs_block PASSED [ 75%]
+tests/test_benchmark_qualification.py::test_mixed_burst_probe_and_worker_restart_block PASSED [ 77%]
+tests/test_benchmark_qualification.py::test_oversized_payload_changed_blocks PASSED [ 79%]
+tests/test_benchmark_qualification.py::test_unexpected_transform_blocks PASSED [ 81%]
+tests/test_benchmark_qualification.py::test_negative_counts_are_incomplete PASSED [ 83%]
+tests/test_benchmark_qualification.py::test_inconsistent_percentiles_are_incomplete PASSED [ 85%]
+tests/test_benchmark_qualification.py::test_unproven_visible_meaning_is_incomplete PASSED [ 87%]
+tests/test_benchmark_qualification.py::test_missing_v1_hook_run_is_incomplete PASSED [ 89%]
+tests/test_benchmark_qualification.py::test_unknown_renderer_arm_is_rejected PASSED [ 91%]
+tests/test_benchmark_qualification.py::test_two_faults_keep_both_reasons PASSED [ 93%]
+tests/test_benchmark_qualification.py::test_stale_candidate_digest_is_incomplete PASSED [ 95%]
+tests/test_benchmark_qualification.py::test_report_roundtrip_through_the_real_writer PASSED [ 97%]
+tests/test_benchmark_qualification.py::test_context_tables_body_association_blocks PASSED [100%]
+
+============================== 48 passed in 8.27s ==============================

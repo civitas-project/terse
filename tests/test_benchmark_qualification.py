@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import math
+import os
+import platform
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent
+TREE_SCOPE = ("src", "benchmarks", "bridges", "tests", "pyproject.toml", "uv.lock")
 
 
 def _load_benchmark() -> Any:
@@ -64,11 +70,6 @@ def _summary(
 
 def _report() -> dict[str, Any]:
     pairs = 30
-    import subprocess
-
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=True
-    ).stdout.strip()
     workloads: dict[str, Any] = {}
     for name in BENCH.REQUIRED_WORKLOADS:
         per_run = ({"near_limit": 3, "large_unicode": 10}.get(name, 20) - 1) * pairs
@@ -139,16 +140,55 @@ def _report() -> dict[str, Any]:
             "tool.execute.after": _summary(requests=5),
         },
         "input_bytes": {name: 1000 for name in BENCH.REQUIRED_WORKLOADS},
-        "versions": {
-            "terse_head": revision,
-            "diff_digest": "d" * 64,
-            "python": "3.12.16",
-            "uv": "0.13.9",
-            "bun": "1.4.5",
-            "host": "Linux-x86_64",
-            "cpu": "x86_64",
-            "seed": BENCH.SEED,
-        },
+        # Independently established context, not values copied from the code
+        # under test: the report is fresh only for this checkout and runtime.
+        "versions": _independent_versions(),
+    }
+
+
+def _git_bytes(*args: str) -> bytes:
+    return subprocess.run(["git", *args], cwd=REPO, capture_output=True, check=True).stdout
+
+
+def _independent_digest() -> str:
+    diff = _git_bytes("diff", "HEAD", "--", *TREE_SCOPE)
+    status = _git_bytes("status", "--porcelain", "-uall", "-z", "--", *TREE_SCOPE)
+    h = hashlib.sha256(diff + status)
+    for entry in status.split(b"\0"):
+        if len(entry) <= 3 or entry[:2] != b"??":
+            continue
+        rel = os.fsdecode(entry[3:])
+        path = REPO / rel
+        h.update(b"untracked\0")
+        h.update(rel.encode())
+        h.update(b"\0")
+        if path.is_symlink():
+            h.update(b"symlink\0")
+            h.update(os.fsencode(os.readlink(path)))
+        elif path.is_file():
+            h.update(path.read_bytes())
+        else:
+            h.update(b"non-file\0")
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _independent_versions() -> dict[str, Any]:
+    bun = shutil.which("bun")
+    return {
+        "terse_head": _git_bytes("rev-parse", "HEAD").decode().strip(),
+        "diff_digest": _independent_digest(),
+        "python": platform.python_version(),
+        "uv": subprocess.run(["uv", "--version"], capture_output=True, text=True).stdout.split()[1]
+        if shutil.which("uv")
+        else "unavailable",
+        "bun": subprocess.run([bun, "--version"], capture_output=True, text=True).stdout.strip()
+        if bun
+        else "unavailable",
+        "host": f"{platform.system()}-{platform.machine()}",
+        "cpu": platform.processor() or platform.machine(),
+        "seed": BENCH.SEED,
+        "oracle": "worker-paired-oracle-v2",
     }
 
 
@@ -389,9 +429,9 @@ def test_two_faults_keep_both_reasons() -> None:
 
 def test_stale_candidate_digest_is_incomplete() -> None:
     report = _report()
-    assert BENCH.qualification(report, expected_digest="d" * 64)["reasons"] == []
-    stale = BENCH.qualification(report, expected_digest="e" * 64)
-    assert any("candidate digest" in r for r in stale["reasons"])
+    assert _reasons(report) == []
+    report["versions"]["diff_digest"] = "e" * 64
+    assert any("diff_digest" in r and "trusted context" in r for r in _reasons(report))
 
 
 def test_report_roundtrip_through_the_real_writer() -> None:

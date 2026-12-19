@@ -158,23 +158,62 @@ exec "{python}" "$@"
 """
 
 
-def _versions() -> dict[str, Any]:
+# Canonical identity scope: measured code, tests and build configuration only.
+# Generated audit output is excluded explicitly so a run never hashes its own
+# evidence (no self-referential digest).
+TREE_SCOPE = ("src", "benchmarks", "bridges", "tests", "pyproject.toml", "uv.lock")
+ORACLE_VERSION = "worker-paired-oracle-v2"
+VERSION_FIELDS = (
+    "terse_head",
+    "diff_digest",
+    "python",
+    "uv",
+    "bun",
+    "host",
+    "cpu",
+    "seed",
+    "oracle",
+)
+
+
+def _git_output(*args: str) -> bytes | None:
+    try:
+        result = subprocess.run(["git", *args], cwd=REPO, capture_output=True)
+    except OSError:
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _tree_identity() -> tuple[str, str] | None:
+    """(HEAD, canonical digest of the diff and every untracked file in scope)."""
+    head = _git_output("rev-parse", "HEAD")
+    diff = _git_output("diff", "HEAD", "--", *TREE_SCOPE)
+    status = _git_output("status", "--porcelain", "-uall", "-z", "--", *TREE_SCOPE)
+    if head is None or diff is None or status is None:
+        return None
+    h = hashlib.sha256(diff + status)
+    for entry in status.split(b"\0"):
+        if len(entry) <= 3 or entry[:2] != b"??":
+            continue
+        rel = os.fsdecode(entry[3:])
+        path = REPO / rel
+        h.update(b"untracked\0")
+        h.update(rel.encode())
+        h.update(b"\0")
+        if path.is_symlink():
+            h.update(b"symlink\0")
+            h.update(os.fsencode(os.readlink(path)))
+        elif path.is_file():
+            h.update(path.read_bytes())
+        else:
+            h.update(b"non-file\0")
+        h.update(b"\0")
+    return head.decode().strip(), h.hexdigest()
+
+
+def _runtime_versions() -> dict[str, Any]:
     bun = shutil.which("bun")
-    # Identity covers measured code, tests and build configuration only.
-    # Audit evidence written while the run is in progress must not change the
-    # digest of the tree that was measured (no self-referential hash).
-    scope = ("src", "benchmarks", "tests", "pyproject.toml", "uv.lock")
-    diff = subprocess.run(
-        ["git", "diff", "HEAD", "--", *scope], cwd=REPO, capture_output=True
-    ).stdout
-    status = subprocess.run(
-        ["git", "status", "--porcelain", "--", *scope], cwd=REPO, capture_output=True
-    ).stdout
     return {
-        "terse_head": subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True
-        ).stdout.strip(),
-        "diff_digest": hashlib.sha256(diff + status).hexdigest(),
         "python": platform.python_version(),
         "uv": subprocess.run(["uv", "--version"], capture_output=True, text=True).stdout.split()[1]
         if shutil.which("uv")
@@ -184,7 +223,37 @@ def _versions() -> dict[str, Any]:
         else "unavailable",
         "host": f"{platform.system()}-{platform.machine()}",
         "cpu": platform.processor() or platform.machine(),
+    }
+
+
+def _versions() -> dict[str, Any]:
+    identity = _tree_identity()
+    head, digest = identity if identity is not None else ("", hashlib.sha256(b"").hexdigest())
+    return {
+        "terse_head": head,
+        "diff_digest": digest,
+        **_runtime_versions(),
         "seed": SEED,
+        "oracle": ORACLE_VERSION,
+    }
+
+
+def _trusted_versions() -> dict[str, Any] | None:
+    """The independently established context a fresh report must match.
+
+    It is computed from the checkout and the running environment, never from
+    a submitted report. None means the context itself is unavailable.
+    """
+    identity = _tree_identity()
+    if identity is None:
+        return None
+    head, digest = identity
+    return {
+        "terse_head": head,
+        "diff_digest": digest,
+        **_runtime_versions(),
+        "seed": SEED,
+        "oracle": ORACLE_VERSION,
     }
 
 
@@ -543,38 +612,88 @@ def _pytest_evidence(source: str, visible: str) -> bool:
     return True
 
 
+_SOURCE_HEADER = re.compile(r"^terse-filtered: [^\n]*$")
 _SOURCE_OMISSION = re.compile(
-    r"^\s*(?:terse-filtered:.*"
-    r"|.*?\b(\d+) (?:passing/verbose |verbose )?lines? omitted\b.*"
-    r"|\[\.\.\. (\d+) lines? omitted.*\])$"
+    r"^(?P<indent>[ \t]*)\.\.\. \[L(?P<start>\d+)-L(?P<end>\d+): (?P<count>\d+) "
+    r"(?P<kind>lines?|comment/blank lines?|similar functions \([^)\n]*\)) omitted\]$"
 )
+
+
+def _indent_width(line: str) -> int:
+    prefix = line[: len(line) - len(line.lstrip())]
+    return len(prefix.expandtabs(4))
 
 
 def _source_evidence(source: str, visible: str) -> bool:
     """Ordered, verbatim binding of every source line to the visible text.
 
-    A line may only be absent when the transformation contract replaced it by
-    an explicit omission marker (or terse's own header). Reordered, swapped or
-    re-indented content is rejected even when every line exists somewhere.
+    A line may only be absent when a documented omission marker names the
+    exact next source range, its independently recomputed eligible count and
+    a legal indentation. A bare count, arbitrary marker-like text, an
+    overlapping or overflowing range, or the loss of every visible anchor is
+    rejected.
     """
-    expected = [line for line in source.splitlines() if line.strip()]
-    index = 0
-    for candidate in visible.splitlines():
-        if index < len(expected) and candidate == expected[index]:
-            index += 1
+    source_lines = source.splitlines()
+    total = len(source_lines)
+    if total == 0:
+        return not visible.strip()
+    expected = 1  # next expected 1-based source line
+    anchors = 0
+    header_seen = False
+    for number, raw in enumerate(visible.splitlines()):
+        line = raw.rstrip("\r")
+        if not line.strip():
             continue
-        marker = _SOURCE_OMISSION.match(candidate)
-        if marker is not None:
-            count = marker.group(1) or marker.group(2)
-            if count is not None:
-                index += int(count)
-                if index > len(expected):
-                    return False
+        if _SOURCE_HEADER.match(line):
+            if header_seen or number != 0:
+                return False
+            header_seen = True
             continue
-        if not candidate.strip():
+        if expected <= total and line == source_lines[expected - 1]:
+            expected += 1
+            anchors += 1
             continue
-        return False
-    return index == len(expected)
+        marker = _SOURCE_OMISSION.match(line)
+        if marker is None:
+            return False
+        start = int(marker.group("start"))
+        end = int(marker.group("end"))
+        count = int(marker.group("count"))
+        if start != expected or start < 1 or end < start or end > total or count <= 0:
+            return False
+        span = source_lines[start - 1 : end]
+        kind = marker.group("kind")
+        if kind.startswith("comment/blank"):
+            eligible = sum(1 for item in span if not item.strip() or item.lstrip().startswith("#"))
+            if eligible != len(span) or count != eligible:
+                return False
+        elif kind.startswith("similar functions"):
+            eligible = sum(1 for item in span if re.match(r"^[ \t]*(?:async )?def ", item))
+            if count != eligible:
+                return False
+        else:
+            if count != len(span):
+                return False
+            # A body fold must sit below an already visible line: omitting
+            # from the first line, or a line that is not deeper than the last
+            # visible one, is not an eligible body reduction.
+            if start == 1:
+                return False
+            previous = source_lines[start - 2]
+            if any(
+                item.strip() and _indent_width(item) <= _indent_width(previous) for item in span
+            ):
+                return False
+        marker_indent = _indent_width(marker.group("indent"))
+        first = next((item for item in span if item.strip()), "")
+        first_indent = _indent_width(first)
+        if kind.startswith("line"):
+            if not (marker_indent == first_indent or (marker_indent == 4 and first_indent >= 4)):
+                return False
+        elif marker_indent > first_indent:
+            return False
+        expected = end + 1
+    return expected == total + 1 and anchors > 0
 
 
 def _paths_evidence(source: str, visible: str) -> bool:
@@ -1131,32 +1250,30 @@ def _revision_exists(revision: str) -> bool:
     return result.returncode == 0
 
 
-def _versions_problems(versions: Any) -> list[str]:
+def _versions_problems(versions: Any, context: dict[str, Any] | None) -> list[str]:
     problems: list[str] = []
     if not isinstance(versions, dict):
         return ["missing versions section"]
-    required = {"terse_head", "diff_digest", "python", "uv", "bun", "host", "cpu", "seed"}
+    required = set(VERSION_FIELDS)
     missing = sorted(required - set(versions))
     if missing:
         problems.append(f"versions missing {', '.join(missing)}")
     unexpected = sorted(set(versions) - required)
     if unexpected:
         problems.append(f"versions has unexpected {', '.join(unexpected)}")
-    revision = versions.get("terse_head")
-    if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
-        problems.append("terse_head is not a 40-hex revision")
-    elif not _revision_exists(revision):
-        problems.append(f"terse_head {revision[:12]}… does not resolve in this repository")
-    digest = versions.get("diff_digest")
-    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-        problems.append("diff_digest is not a 64-hex digest")
-    seed = versions.get("seed")
-    if not isinstance(seed, int) or isinstance(seed, bool) or seed != SEED:
-        problems.append(f"seed {seed!r} is not the frozen run-plan seed {SEED}")
-    for key in ("python", "uv", "bun", "host", "cpu"):
+    if context is None:
+        problems.append("trusted run context unavailable: a fresh report cannot qualify")
+        return problems
+    for key in VERSION_FIELDS:
         value = versions.get(key)
-        if not isinstance(value, str) or not value.strip():
-            problems.append(f"versions {key} is missing or malformed")
+        expected = context.get(key)
+        if type(value) is not type(expected) or value != expected:
+            problems.append(
+                f"versions {key} {value!r} does not match the trusted context {expected!r}"
+            )
+    revision = versions.get("terse_head")
+    if isinstance(revision, str) and revision and not _revision_exists(revision):
+        problems.append(f"terse_head {revision[:12]}… does not resolve in this repository")
     return problems
 
 
@@ -1267,6 +1384,78 @@ def _expected_burst(name: str) -> int:
 def qualification(
     report: dict[str, Any], *, quick: bool = False, expected_digest: str | None = None
 ) -> dict[str, Any]:
+    """Fresh qualification against the trusted context of this checkout.
+
+    Expected values come from the environment, never from the report under
+    test. A report from another revision, tree, runtime, platform or oracle is
+    rejected. `expected_digest` is only a redundant caller check: it can add a
+    reason but can never bypass the trusted context. Exact historical replay
+    goes through `replay_qualification` or a registered immutable fixture.
+    """
+    # Exact replay of a registered immutable fixture trusts no report field:
+    # the whole-report identity already proved it.
+    context = None if _historical_fixture(report) is not None else _trusted_versions()
+    return _qualify(report, quick=quick, context=context, expected_digest=expected_digest)
+
+
+# Canonical sha256 of immutable, registered historical reports. Identity is the
+# whole serialized report, never a field the report itself could relabel.
+HISTORICAL_FIXTURES = {
+    "6c5c59bbe57f2529c73c489cf41613e7aeba17f161653169858f83628ed62cda": (
+        "m25-m32/worker_paired-30pairs"
+    ),
+}
+
+
+def _canonical_report_hash(report: dict[str, Any]) -> str | None:
+    try:
+        return hashlib.sha256(_serialize_report(report).encode()).hexdigest()
+    except (TypeError, ValueError):
+        return None
+
+
+def _historical_fixture(report: dict[str, Any]) -> str | None:
+    digest = _canonical_report_hash(report)
+    return HISTORICAL_FIXTURES.get(digest) if digest is not None else None
+
+
+def replay_qualification(
+    report: dict[str, Any], context: dict[str, Any], *, quick: bool = False
+) -> dict[str, Any]:
+    """Qualify a historical report only within its frozen manifest scope.
+
+    The manifest must carry the full bound context plus a `fixture_id`; it is
+    supplied by the caller from an immutable source and is never derived from
+    the submitted report. The result is labelled as historical replay and is
+    not a current qualification.
+    """
+    if not isinstance(context, dict) or _empty_string(context.get("fixture_id")):
+        return {
+            "schema_version": QUALIFICATION_SCHEMA_VERSION,
+            "scope": "historical replay refused: no trusted immutable fixture identity",
+            "configurations": {},
+            "reasons": ["historical replay requires a fixture_id from an immutable manifest"],
+            "defaults_changed": False,
+        }
+    result = _qualify(report, quick=quick, context=context)
+    result["scope"] = (
+        f"historical replay of fixture {context['fixture_id']}: "
+        "not a qualification of the current checkout"
+    )
+    return result
+
+
+def _empty_string(value: Any) -> bool:
+    return not isinstance(value, str) or not value.strip()
+
+
+def _qualify(
+    report: dict[str, Any],
+    *,
+    quick: bool,
+    context: dict[str, Any] | None,
+    expected_digest: str | None = None,
+) -> dict[str, Any]:
     """Evidence-driven qualification with a separate status per configuration.
 
     Old reports without request-level proof are incomplete, not promotable.
@@ -1275,6 +1464,7 @@ def qualification(
     scoped: dict[str, list[str]] = {}
     transport: list[str] = []
     renderer: list[str] = []
+    historical = _historical_fixture(report) if context is None else None
 
     def scope_reasons(scope: str) -> list[str]:
         return scoped.setdefault(scope, [])
@@ -1289,17 +1479,18 @@ def qualification(
     if report.get("evidence_kind") != "measured":
         insufficient.append("synthetic-only evidence cannot qualify a default")
     versions = report.get("versions")
-    insufficient.extend(_versions_problems(versions))
-    digest = versions.get("diff_digest") if isinstance(versions, dict) else None
-    if (
-        isinstance(digest, str)
-        and digest
-        and expected_digest is not None
-        and digest != expected_digest
-    ):
-        insufficient.append(
-            f"stale candidate digest {digest[:12]}…: the report was not produced by this checkout"
-        )
+    if historical is not None:
+        # Exact replay of an immutable fixture: the whole-report hash is the
+        # proof, so no field is trusted from the report itself.
+        pass
+    else:
+        insufficient.extend(_versions_problems(versions, context))
+    if expected_digest is not None:
+        digest = versions.get("diff_digest") if isinstance(versions, dict) else None
+        if digest != expected_digest:
+            insufficient.append(
+                f"candidate digest {str(digest)[:12]}… does not match the caller's expected digest"
+            )
     input_bytes = report.get("input_bytes")
     if not isinstance(input_bytes, dict) or set(input_bytes) != set(REQUIRED_WORKLOADS):
         insufficient.append("input_bytes does not identify every required workload")
@@ -1546,7 +1737,14 @@ def qualification(
     }
     return {
         "schema_version": QUALIFICATION_SCHEMA_VERSION,
-        "scope": "offline transport, renderer and recovery evidence; no task-quality claim",
+        "scope": (
+            "offline transport, renderer and recovery evidence; no task-quality claim"
+            + (
+                f" (historical replay of {historical}: not a qualification of the current checkout)"
+                if historical
+                else ""
+            )
+        ),
         "configurations": configurations,
         "reasons": _dedupe(combined),
         "defaults_changed": False,

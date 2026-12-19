@@ -82,10 +82,17 @@ def test_correct_original_with_wrong_visible_body_is_rejected() -> None:
 def test_valid_reductions_with_contract_markers_are_accepted() -> None:
     header = "terse-filtered: tool=shell format=source status=success\n"
     assert evidence(visible=header + SOURCE)
+    # R1: the marker must bind an explicit source range and count; a bare
+    # count is not proof of semantic preservation.
     omitted = SOURCE.replace(
-        "def helper_1():\n    return 1\n", "def helper_1():\n    [...] 1 line omitted\n"
+        "def helper_1():\n    return 1\n", "def helper_1():\n    ... [L2-L2: 1 line omitted]\n"
     )
     assert evidence(visible=omitted)
+    assert not evidence(
+        visible=SOURCE.replace(
+            "def helper_1():\n    return 1\n", "def helper_1():\n    [...] 1 line omitted\n"
+        )
+    )
 
 
 def test_numeric_json_control_stays_typed() -> None:

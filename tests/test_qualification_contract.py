@@ -86,20 +86,21 @@ def test_historical_replay_cannot_authorize_the_current_candidate() -> None:
     assert any("candidate digest" in reason for reason in result["reasons"])
 
 
-def _fresh_bound() -> dict[str, Any]:
-    import subprocess
-
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=True
-    ).stdout.strip()
-    fresh = copy.deepcopy(historical())
-    fresh["versions"]["terse_head"] = revision
-    fresh["versions"]["diff_digest"] = "f" * 64
-    return json.loads(BENCH._serialize_report(fresh))
+def _fresh_report() -> dict[str, Any]:
+    """Independently bound synthetic report: the provenance is real, the
+    measurements are synthetic, so semantic mutations stay the only variable."""
+    spec = importlib.util.spec_from_file_location(
+        "qualification_fixture_for_contract", REPO / "tests" / "test_benchmark_qualification.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return json.loads(BENCH._serialize_report(module._report()))
 
 
 def test_freshly_bound_synthetic_evidence_is_semantically_mutated() -> None:
-    fresh = _fresh_bound()
+    fresh = _fresh_report()
     assert reasons(fresh) == []
     partial = mutate(
         fresh,
@@ -107,7 +108,7 @@ def test_freshly_bound_synthetic_evidence_is_semantically_mutated() -> None:
         {"recovery_checked": 1, "recovery_verified": 1},
     )
     assert any("recovery checked" in reason for reason in reasons(partial))
-    assert not any("candidate digest" in reason for reason in reasons(partial))
+    assert not any("trusted context" in reason for reason in reasons(partial))
     no_seed = mutate(fresh, "versions", {"seed": None})
     assert any("seed" in reason for reason in reasons(no_seed))
     assert not any("candidate digest" in reason for reason in reasons(no_seed))
@@ -175,7 +176,7 @@ def test_each_frozen_mutation_is_rejected_for_its_reason() -> None:
 
 def test_five_vs_one_recovery_is_rejected_but_legacy_control_stays() -> None:
     changed = mutate(
-        historical(),
+        _fresh_report(),
         "renderer_matrix/precision_json/worker:adaptive",
         {
             "requests": 5,

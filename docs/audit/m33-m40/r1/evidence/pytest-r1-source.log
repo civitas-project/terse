@@ -1,0 +1,36 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /home/da578/Documents/Projects/Python/terse-m33-m40/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /home/da578/Documents/Projects/Python/terse-m33-m40
+configfile: pyproject.toml
+plugins: anyio-4.16.0, hypothesis-6.170.33, platformdirs-4.14.9, cov-7.1.0
+collecting ... collected 25 items
+
+tests/test_r1_source_evidence.py::test_exact_source_is_the_only_trivially_accepted_form PASSED [  4%]
+tests/test_r1_source_evidence.py::test_arbitrary_marker_like_text_is_rejected PASSED [  8%]
+tests/test_r1_source_evidence.py::test_bare_count_without_a_bound_range_is_rejected PASSED [ 12%]
+tests/test_r1_source_evidence.py::test_whole_source_omission_is_rejected PASSED [ 16%]
+tests/test_r1_source_evidence.py::test_marker_must_start_at_the_next_expected_line PASSED [ 20%]
+tests/test_r1_source_evidence.py::test_marker_range_must_not_overflow_the_source PASSED [ 24%]
+tests/test_r1_source_evidence.py::test_zero_and_negative_counts_are_rejected PASSED [ 28%]
+tests/test_r1_source_evidence.py::test_count_must_equal_the_bound_span PASSED [ 32%]
+tests/test_r1_source_evidence.py::test_overlapping_or_reordered_ranges_are_rejected PASSED [ 36%]
+tests/test_r1_source_evidence.py::test_comment_like_marker_is_not_a_documented_marker PASSED [ 40%]
+tests/test_r1_source_evidence.py::test_marker_indentation_must_fit_the_omitted_span PASSED [ 44%]
+tests/test_r1_source_evidence.py::test_bound_body_omission_with_visible_anchors_is_accepted PASSED [ 48%]
+tests/test_r1_source_evidence.py::test_documented_header_is_accepted_only_first PASSED [ 52%]
+tests/test_r1_source_evidence.py::test_swapped_bodies_are_rejected PASSED [ 56%]
+tests/test_r1_source_evidence.py::test_comment_span_must_contain_only_comment_or_blank_lines PASSED [ 60%]
+tests/test_source_evidence_contract.py::test_unchanged_source_is_accepted PASSED [ 64%]
+tests/test_source_evidence_contract.py::test_swapped_return_bodies_are_rejected PASSED [ 68%]
+tests/test_source_evidence_contract.py::test_equal_token_swap_is_rejected_by_comment_ownership PASSED [ 72%]
+tests/test_source_evidence_contract.py::test_repeated_return_in_different_scopes_is_rejected PASSED [ 76%]
+tests/test_source_evidence_contract.py::test_reordered_blocks_are_rejected PASSED [ 80%]
+tests/test_source_evidence_contract.py::test_altered_indentation_is_rejected PASSED [ 84%]
+tests/test_source_evidence_contract.py::test_missing_evidence_is_rejected PASSED [ 88%]
+tests/test_source_evidence_contract.py::test_correct_original_with_wrong_visible_body_is_rejected PASSED [ 92%]
+tests/test_source_evidence_contract.py::test_valid_reductions_with_contract_markers_are_accepted PASSED [ 96%]
+tests/test_source_evidence_contract.py::test_numeric_json_control_stays_typed PASSED [100%]
+
+============================== 25 passed in 0.60s ==============================

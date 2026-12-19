@@ -10,16 +10,21 @@ not import this module. Run after the evidence artifacts exist:
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
+import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[4]
-PKG = ROOT / "docs/audit/m33-m40"
+ORIGINAL = ROOT / "docs/audit/m33-m40"
+PKG = ORIGINAL / "r1"
 ENV = "Linux-x86_64; Python 3.12.16; Node v26.13.1; Bun 1.4.5"
-RUN = "m39-replay-20261218"
+RUN = "r1-repair-20261218"
 BASE = "8b984ba5b0a465e9e61fbe1f8e624d813c2c4f38"
+ANCHOR = "b96aa1af1599d644257ac19230b795d19c6e3a65"
 
 DOMAIN = {
     "D01": ("offline synthetic workspace", "information integrity"),
@@ -80,11 +85,11 @@ BENCHMARK = "evidence/benchmark-30pairs.json"
 PROOF = "evidence/supplemental.json"
 
 PYTEST_COMMANDS = {
-    STORAGE: "uv run pytest -v tests/test_storage_ownership.py tests/test_storage_hardening.py",
-    ACCOUNTING: "uv run pytest -v tests/test_accounting_contract.py tests/test_core_evaluation.py",
-    SOURCE: "uv run pytest -v tests/test_source_evidence_contract.py",
-    QUALIFICATION: "uv run pytest -v tests/test_qualification_contract.py tests/test_benchmark_qualification.py",
-    AUDIT: "uv run pytest -v tests/test_audit_package.py",
+    STORAGE: "uv run pytest -vv tests/test_storage_ownership.py tests/test_storage_hardening.py",
+    ACCOUNTING: "uv run pytest -vv tests/test_accounting_contract.py tests/test_core_evaluation.py",
+    SOURCE: "uv run pytest -vv tests/test_source_evidence_contract.py",
+    QUALIFICATION: "uv run pytest -vv tests/test_qualification_contract.py tests/test_benchmark_qualification.py",
+    AUDIT: "uv run pytest -vv tests/test_audit_package.py",
 }
 
 # Storage
@@ -355,6 +360,410 @@ for case, selector, spec in [
     )
 
 
+# ---------------------------------------------------------------------------
+# R1: reopened findings F01-F04, kept separate from the original inventory.
+# ---------------------------------------------------------------------------
+
+R1_STORAGE_CMD = (
+    "uv run pytest -vv tests/test_r1_purge_ownership.py tests/test_storage_ownership.py "
+    "tests/test_storage_hardening.py tests/test_residual_b06.py"
+)
+R1_SOURCE_CMD = (
+    "uv run pytest -vv tests/test_r1_source_evidence.py tests/test_source_evidence_contract.py"
+)
+R1_PROVENANCE_CMD = (
+    "uv run pytest -vv tests/test_r1_provenance.py tests/test_benchmark_qualification.py"
+)
+R1_DECISIONS_CMD = "uv run pytest -vv tests/test_r1_decision_integrity.py"
+R1_STORAGE_LOG = "evidence/pytest-r1-storage.log"
+R1_SOURCE_LOG = "evidence/pytest-r1-source.log"
+R1_PROVENANCE_LOG = "evidence/pytest-r1-provenance.log"
+R1_DECISIONS_LOG = "evidence/pytest-r1-decisions.log"
+MUTATIONS_R1 = "evidence/checker-mutations.json"
+
+R1_CASES: list[dict[str, Any]] = []
+
+
+def r1(case: str, domain: str, expect: str, artifact: str, selector: str, command: str) -> None:
+    R1_CASES.append({"id": case, "domain": domain, "expect": expect})
+    ev(case, kind="pytest", artifact=artifact, selector=selector, command=command)
+
+
+def r1_extra(case: str, artifact: str, selector: str, reuse: str) -> None:
+    E[case].setdefault("extra", []).append(
+        {
+            "kind": "pytest",
+            "artifact": artifact,
+            "selector": selector,
+            "reuse_argument": reuse,
+        }
+    )
+
+
+# F01: default purge ownership and shared-byte ambiguity.
+for case, expect, node in [
+    (
+        "R1-STO-01",
+        "nested database, its bytes and a reopened working database survive; A reindexes",
+        "test_default_purge_keeps_nested_database_bytes_and_working_db",
+    ),
+    (
+        "R1-STO-02",
+        "a custom purge keeps the default database and its bytes",
+        "test_reversed_roles_custom_purge_keeps_default_database",
+    ),
+    (
+        "R1-STO-03",
+        "an internal sibling database survives a default purge",
+        "test_internal_and_external_siblings_survive_default_purge[internal]",
+    ),
+    (
+        "R1-STO-04",
+        "an external sibling database survives a default purge",
+        "test_internal_and_external_siblings_survive_default_purge[external]",
+    ),
+    (
+        "R1-STO-05",
+        "identical bytes stay with the surviving database",
+        "test_identical_bytes_stay_with_the_surviving_database",
+    ),
+    (
+        "R1-STO-06",
+        "a shared legacy shard claimed by a sibling is kept",
+        "test_legacy_shared_shard_claimed_by_sibling_is_kept",
+    ),
+    (
+        "R1-STO-07",
+        "an unowned legacy shard is never deleted",
+        "test_unowned_legacy_shard_is_never_deleted",
+    ),
+    (
+        "R1-STO-08",
+        "a default-only state directory is still removed",
+        "test_default_only_state_directory_is_removed",
+    ),
+    (
+        "R1-STO-09",
+        "a symlinked database file is refused before mutation",
+        "test_purge_refuses_symlinked_database_file_before_mutation",
+    ),
+    (
+        "R1-STO-10",
+        "a symlinked shard is refused and its target kept",
+        "test_symlinked_shard_is_refused_and_target_kept",
+    ),
+    (
+        "R1-STO-11",
+        "an interrupted cleanup is reclaimed by purge",
+        "test_interrupted_cleanup_is_reclaimed_by_purge",
+    ),
+    (
+        "R1-STO-12",
+        "concurrent sibling writes are never deleted by a default purge",
+        "test_concurrent_default_purge_never_deletes_sibling_bytes",
+    ),
+]:
+    r1(
+        case,
+        "D07",
+        expect,
+        R1_STORAGE_LOG,
+        f"tests/test_r1_purge_ownership.py::{node}",
+        R1_STORAGE_CMD,
+    )
+r1_extra(
+    "R1-STO-07",
+    R1_STORAGE_LOG,
+    "tests/test_r1_purge_ownership.py::test_default_expiry_never_claims_sibling_legacy_shard",
+    "same ambiguity class: expiry scanning also never claims a sibling shard",
+)
+r1_extra(
+    "R1-STO-08",
+    R1_STORAGE_LOG,
+    "tests/test_r1_purge_ownership.py::test_custom_path_aliasing_the_default_database_has_default_ownership",
+    "same default-ownership case reached through an explicit aliasing path",
+)
+r1_extra(
+    "R1-STO-09",
+    R1_STORAGE_LOG,
+    "tests/test_r1_purge_ownership.py::test_custom_symlink_alias_is_refused",
+    "same refusal class for a custom path that is a symlink",
+)
+
+# F02: documented marker grammar and independently bound spans.
+for case, expect, node in [
+    ("R1-SRC-01", "exact source accepted", "test_exact_source_is_the_only_trivially_accepted_form"),
+    (
+        "R1-SRC-02",
+        "arbitrary marker-like text rejected",
+        "test_arbitrary_marker_like_text_is_rejected",
+    ),
+    (
+        "R1-SRC-03",
+        "bare count without a range rejected",
+        "test_bare_count_without_a_bound_range_is_rejected",
+    ),
+    ("R1-SRC-04", "whole-source omission rejected", "test_whole_source_omission_is_rejected"),
+    (
+        "R1-SRC-05",
+        "marker must start at the next expected line",
+        "test_marker_must_start_at_the_next_expected_line",
+    ),
+    ("R1-SRC-06", "range overflow rejected", "test_marker_range_must_not_overflow_the_source"),
+    (
+        "R1-SRC-07",
+        "zero and negative counts rejected",
+        "test_zero_and_negative_counts_are_rejected",
+    ),
+    ("R1-SRC-08", "count must equal the bound span", "test_count_must_equal_the_bound_span"),
+    (
+        "R1-SRC-09",
+        "overlapping or reordered ranges rejected",
+        "test_overlapping_or_reordered_ranges_are_rejected",
+    ),
+    (
+        "R1-SRC-10",
+        "bound body omission with visible anchors accepted",
+        "test_bound_body_omission_with_visible_anchors_is_accepted",
+    ),
+]:
+    r1(
+        case,
+        "D01",
+        expect,
+        R1_SOURCE_LOG,
+        f"tests/test_r1_source_evidence.py::{node}",
+        R1_SOURCE_CMD,
+    )
+r1_extra(
+    "R1-SRC-01",
+    R1_SOURCE_LOG,
+    "tests/test_r1_source_evidence.py::test_documented_header_is_accepted_only_first",
+    "same ordering rule for the documented header",
+)
+r1_extra(
+    "R1-SRC-02",
+    R1_SOURCE_LOG,
+    "tests/test_r1_source_evidence.py::test_swapped_bodies_are_rejected",
+    "same class: marker-free altered content is rejected",
+)
+r1_extra(
+    "R1-SRC-05",
+    R1_SOURCE_LOG,
+    "tests/test_r1_source_evidence.py::test_marker_indentation_must_fit_the_omitted_span",
+    "same ownership class: indentation must fit the bound span",
+)
+r1_extra(
+    "R1-SRC-09",
+    R1_SOURCE_LOG,
+    "tests/test_r1_source_evidence.py::test_comment_like_marker_is_not_a_documented_marker",
+    "same marker-grammar class: a comment is not a marker",
+)
+r1_extra(
+    "R1-SRC-08",
+    R1_SOURCE_LOG,
+    "tests/test_r1_source_evidence.py::test_comment_span_must_contain_only_comment_or_blank_lines",
+    "same count-binding class for the comment/blank marker",
+)
+
+# F03: independently trusted provenance.
+for case, expect, node in [
+    (
+        "R1-PRV-01",
+        "a clean report is fresh for this checkout",
+        "test_clean_report_is_fresh_for_this_checkout",
+    ),
+    (
+        "R1-PRV-02",
+        "a relabelled revision is rejected",
+        "test_one_field_relabel_is_rejected[revision]",
+    ),
+    (
+        "R1-PRV-03",
+        "a relabelled tree digest is rejected",
+        "test_one_field_relabel_is_rejected[digest]",
+    ),
+    ("R1-PRV-04", "a relabelled runtime is rejected", "test_one_field_relabel_is_rejected[python]"),
+    ("R1-PRV-05", "a relabelled platform is rejected", "test_one_field_relabel_is_rejected[host]"),
+    ("R1-PRV-06", "a relabelled seed is rejected", "test_one_field_relabel_is_rejected[seed]"),
+    ("R1-PRV-07", "a missing or unexpected field is rejected", "test_missing_field_is_rejected"),
+    (
+        "R1-PRV-08",
+        "historical replay is separate from fresh qualification",
+        "test_historical_replay_is_separate_from_fresh_qualification",
+    ),
+]:
+    r1(
+        case,
+        "D10",
+        expect,
+        R1_PROVENANCE_LOG,
+        f"tests/test_r1_provenance.py::{node}",
+        R1_PROVENANCE_CMD,
+    )
+for case, node, reuse in [
+    (
+        "R1-PRV-02",
+        "test_one_field_relabel_is_rejected[uv]",
+        "same field-binding class for the uv runtime",
+    ),
+    (
+        "R1-PRV-02",
+        "test_one_field_relabel_is_rejected[bun]",
+        "same field-binding class for the bun runtime",
+    ),
+    (
+        "R1-PRV-02",
+        "test_one_field_relabel_is_rejected[cpu]",
+        "same field-binding class for the cpu identity",
+    ),
+    (
+        "R1-PRV-02",
+        "test_one_field_relabel_is_rejected[oracle]",
+        "same field-binding class for the oracle version",
+    ),
+    ("R1-PRV-07", "test_unexpected_field_is_rejected", "same identity-set rule for an extra field"),
+    (
+        "R1-PRV-06",
+        "test_wrongly_typed_field_is_rejected",
+        "same typed-binding rule for a string seed",
+    ),
+    (
+        "R1-PRV-08",
+        "test_qualification_has_no_optional_digest_bypass",
+        "same separation: no optional digest bypass exists",
+    ),
+    (
+        "R1-PRV-08",
+        "test_historical_replay_requires_a_fixture_identity",
+        "same separation: replay without a fixture identity is refused",
+    ),
+]:
+    r1_extra(case, R1_PROVENANCE_LOG, f"tests/test_r1_provenance.py::{node}", reuse)
+
+# F04: decision integrity at the function level.
+for case, expect, node in [
+    (
+        "R1-DEC-01",
+        "structural positive control accepted",
+        "test_structural_positive_control_is_accepted",
+    ),
+    (
+        "R1-DEC-02",
+        "a missing configuration is reported",
+        "test_each_missing_configuration_is_reported[oneshot:legacy]",
+    ),
+    ("R1-DEC-03", "an extra configuration is rejected", "test_extra_configuration_is_rejected"),
+    (
+        "R1-DEC-04",
+        "a duplicate configuration is rejected",
+        "test_duplicate_configuration_is_rejected",
+    ),
+    (
+        "R1-DEC-05",
+        "a missing claim identity is rejected",
+        "test_one_identity_mutation_is_rejected[missing-claim]",
+    ),
+    (
+        "R1-DEC-06",
+        "a duplicate claim identity is rejected",
+        "test_one_identity_mutation_is_rejected[duplicate-claim]",
+    ),
+    (
+        "R1-DEC-07",
+        "an unknown claim identity is rejected",
+        "test_one_identity_mutation_is_rejected[unknown-claim]",
+    ),
+    (
+        "R1-DEC-08",
+        "a missing blocker is rejected",
+        "test_one_identity_mutation_is_rejected[missing-blocker]",
+    ),
+    (
+        "R1-DEC-09",
+        "promotion over an unproven blocker is refused",
+        "test_one_identity_mutation_is_rejected[promotion]",
+    ),
+    (
+        "R1-DEC-10",
+        "empty claim lists are rejected",
+        "test_one_identity_mutation_is_rejected[empty-claims]",
+    ),
+    (
+        "R1-DEC-11",
+        "null identities are rejected",
+        "test_one_identity_mutation_is_rejected[null-claims]",
+    ),
+    (
+        "R1-DEC-12",
+        "a relabelled verdict is rejected",
+        "test_one_identity_mutation_is_rejected[wrong-verdict]",
+    ),
+]:
+    r1(
+        case,
+        "D10",
+        expect,
+        R1_DECISIONS_LOG,
+        f"tests/test_r1_decision_integrity.py::{node}",
+        R1_DECISIONS_CMD,
+    )
+for case, node, reuse in [
+    (
+        "R1-DEC-06",
+        "test_one_identity_mutation_is_rejected[defaults]",
+        "same frozen-field rule for defaults_changed",
+    ),
+    (
+        "R1-DEC-07",
+        "test_one_identity_mutation_is_rejected[wrong-blocker-type]",
+        "same typed-identity rule for the blocker list",
+    ),
+    (
+        "R1-DEC-08",
+        "test_one_identity_mutation_is_rejected[wrong-id]",
+        "same identity rule for the decision id",
+    ),
+    (
+        "R1-DEC-09",
+        "test_promotion_is_refused_when_the_blocker_is_unknown",
+        "same promotion gate with an explicitly unproven blocker",
+    ),
+    (
+        "R1-DEC-12",
+        "test_decision_is_recomputed_from_the_claims_not_the_label",
+        "same recomputation rule for a claim-driven verdict",
+    ),
+    (
+        "R1-DEC-10",
+        "test_simultaneous_failures_keep_every_reason",
+        "same preservation rule when several identities fail at once",
+    ),
+]:
+    r1_extra(case, R1_DECISIONS_LOG, f"tests/test_r1_decision_integrity.py::{node}", reuse)
+
+# F04: the obligation map's own mutations.
+for case, key, expect in [
+    ("R1-MAP-01", "mapping_missing", "a missing obligation mapping is rejected"),
+    ("R1-MAP-02", "mapping_foreign_key", "a foreign case id in the mapping is rejected"),
+    ("R1-MAP-03", "mapping_invalidated", "a mapping over invalidated evidence is rejected"),
+]:
+    R1_CASES.append({"id": case, "domain": "D10", "expect": expect})
+    ev(
+        case,
+        kind="json-compare",
+        artifact=MUTATIONS_R1,
+        selector=f"mutations.{key}.rejected",
+        compare={"op": "eq", "value": True},
+        command="uv run python docs/audit/m33-m40/tools/check_mutations.py",
+    )
+
+R1_FAMILIES = {
+    prefix: [spec["id"] for spec in R1_CASES if spec["id"].startswith(prefix)]
+    for prefix in ("R1-STO-", "R1-SRC-", "R1-PRV-", "R1-DEC-", "R1-MAP-")
+}
+
+
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -391,11 +800,198 @@ def write_jsonl(name: str, data: list[dict[str, Any]]) -> None:
     )
 
 
-def main() -> int:
+def _prepare_root(pkg: Path, *, with_map_cases: bool, without_mutations: bool = False) -> None:
+    """Seed a new package root from the immutable historical manifests."""
+    pkg.mkdir(parents=True, exist_ok=True)
+    for name in ("obligations.jsonl", "supplemental.jsonl"):
+        if not (pkg / name).exists():
+            shutil.copyfile(ORIGINAL / name, pkg / name)
+    if not (pkg / "inventory.json").exists() or with_map_cases:
+        original = json.loads((ORIGINAL / "inventory.json").read_text())["cases"]
+        if without_mutations and not with_map_cases:
+            # The mutation harness needs a package before its own artifact
+            # exists; these cases are added back by the final build.
+            deferred = {f"AUD-{index:02d}" for index in range(4, 13)}
+            original = [case for case in original if case["id"] not in deferred]
+        specs = [
+            spec for spec in R1_CASES if with_map_cases or not spec["id"].startswith("R1-MAP-")
+        ]
+        inventory = {
+            "inventory_version": 2,
+            "target_sha": ANCHOR,
+            "kit": "/tmp/opencode/m33-m40-r1",
+            "cases": original
+            + [
+                {"id": spec["id"], "domain": spec["domain"], "expect": spec["expect"]}
+                for spec in specs
+            ],
+        }
+        (pkg / "inventory.json").write_text(json.dumps(inventory, indent=1) + "\n")
+
+
+def _write_obligation_map(
+    pkg: Path,
+    by_case: dict[str, list[str]],
+    claim_cases: dict[str, list[str]],
+) -> None:
+    """Explicitly map every historical obligation to current evidence or a disposition."""
+    obligations = [
+        json.loads(line)
+        for line in (pkg / "obligations.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    unchanged = (
+        "R1 edits no code for this subsystem: the obligation stays with the preserved "
+        "historical evidence in docs/audit/m25-m32 and is outside the reopened R1 scope"
+    )
+    rows: list[dict[str, Any]] = []
+
+    def mapped(obligation_id: str, case_ids: list[str], explanation: str) -> dict[str, Any]:
+        return {
+            "obligation_id": obligation_id,
+            "case_ids": case_ids,
+            "evidence_ids": [eid for cid in case_ids for eid in by_case.get(cid, [])],
+            "disposition": None,
+            "explanation": explanation,
+        }
+
+    def excluded(obligation_id: str, disposition: str, justification: str) -> dict[str, Any]:
+        return {
+            "obligation_id": obligation_id,
+            "case_ids": [],
+            "evidence_ids": [],
+            "disposition": disposition,
+            "justification": justification,
+        }
+
+    for obligation in obligations:
+        obligation_id = obligation["id"]
+        domain = obligation["domain"]
+        if domain in ("D01", "D05"):
+            rows.append(
+                mapped(
+                    obligation_id,
+                    claim_cases["C3"],
+                    f"domain {domain} is discharged by claim C3's ordered visible-source "
+                    "suite; each row maps to the whole independently checked suite, never "
+                    "to an aggregate test count",
+                )
+            )
+        elif domain in ("D08", "D09"):
+            rows.append(
+                mapped(
+                    obligation_id,
+                    claim_cases["C2"],
+                    f"domain {domain} is discharged by claim C2's accounting and evaluator "
+                    "contract suite; the mapping is thematic and every mapped case carries "
+                    "its own evidence record",
+                )
+            )
+        elif domain == "D07":
+            rows.append(
+                mapped(
+                    obligation_id,
+                    claim_cases["C1"],
+                    "domain D07 is discharged by claim C1's storage-ownership suite, which "
+                    "now includes the R1 default-purge regressions",
+                )
+            )
+        elif domain == "D10":
+            rows.append(
+                mapped(
+                    obligation_id,
+                    claim_cases["C4"],
+                    "domain D10 is discharged by claim C4's qualification suite, which now "
+                    "includes the R1 provenance regressions",
+                )
+            )
+        elif domain == "D14":
+            rows.append(
+                mapped(
+                    obligation_id,
+                    claim_cases["C6"],
+                    "domain D14 is discharged by claim C6's six measured performance cases",
+                )
+            )
+        elif domain == "D03":
+            rows.append(
+                mapped(
+                    obligation_id,
+                    ["SUP-D03-01", "SUP-D03-02", "AUD-02", "AUD-03"],
+                    "domain D03 recovery is discharged by the two supplemental proofs and "
+                    "their audit-trail controls; the mapping is many-to-many because one "
+                    "proof exercises several recovery rows",
+                )
+            )
+        elif domain == "D02":
+            rows.append(
+                mapped(
+                    obligation_id,
+                    [
+                        "SUP-D03-01",
+                        "SUP-D03-02",
+                        "AUD-02",
+                        "AUD-03",
+                        "SRC-06",
+                        "R1-STO-01",
+                        "R1-STO-12",
+                    ],
+                    "domain D02 identity, attribution and confinement is discharged by the "
+                    "recovery proofs plus the missing-evidence, storage-ownership and "
+                    "concurrency controls; no single case claims the whole domain",
+                )
+            )
+        elif obligation_id == "AUD-D12-02":
+            rows.append(
+                mapped(
+                    obligation_id,
+                    ["R1-STO-09", "R1-STO-10"],
+                    "workspace containment for this obligation is exercised by the "
+                    "symlink-refusal storage regressions",
+                )
+            )
+        elif obligation_id == "AUD-D11-10":
+            rows.append(
+                excluded(
+                    obligation_id,
+                    "unproven-live",
+                    "the strict live budget bound cannot be exercised offline and no hard "
+                    "per-call cap exists; it remains UNPROVEN under C7 and is never "
+                    "reported as passing",
+                )
+            )
+        else:
+            rows.append(excluded(obligation_id, "unchanged-outside-r1-scope", unchanged))
+    (pkg / "obligation_map.jsonl").write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows), encoding="utf-8"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    global PKG
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", default=str(ORIGINAL / "r1"))
+    parser.add_argument(
+        "--with-map-cases",
+        action="store_true",
+        help="include the R1-MAP cases (after checker mutations exist)",
+    )
+    parser.add_argument(
+        "--without-mutations",
+        action="store_true",
+        help="bootstrap build: defer cases that need checker-mutations.json",
+    )
+    args = parser.parse_args(argv)
+    PKG = Path(args.root).resolve()
+    if ORIGINAL.resolve() == PKG:
+        print("refusing to rewrite the historical package; use a new root", file=sys.stderr)
+        return 2
+    _prepare_root(PKG, with_map_cases=args.with_map_cases, without_mutations=args.without_mutations)
+    is_r1 = ORIGINAL.resolve() != PKG
     provenance = {
         "baseline_sha": BASE,
         "candidate_tree_digest": source_digest(ROOT),
-        "oracle": "m33-m40-oracle-v1",
+        "oracle": "m33-m40-oracle-v2" if is_r1 else "m33-m40-oracle-v1",
         "configuration": "offline-linux-x86_64-python3.12",
         "environment": ENV,
         "generator": "docs/audit/m33-m40/tools/build_package.py",
@@ -513,17 +1109,51 @@ def main() -> int:
     by_case: dict[str, list[str]] = {}
     for row in evidence:
         by_case.setdefault(row["case_id"], []).append(row["evidence_id"])
+    built_ids = {case["id"] for case in cases}
+
+    def present(case_ids: list[str]) -> list[str]:
+        return [case_id for case_id in case_ids if case_id in built_ids]
+
+    families = {
+        prefix: present([spec["id"] for spec in R1_CASES if spec["id"].startswith(prefix)])
+        if is_r1
+        else []
+        for prefix in R1_FAMILIES
+    }
     claims = [
-        ("C1", "Storage ownership isolation", ["STO-%02d" % i for i in range(1, 9)]),
-        ("C2", "Accounting and completion semantics", ["ACC-%02d" % i for i in range(1, 12)]),
-        ("C3", "Visible source correctness", ["SRC-%02d" % i for i in range(1, 11)]),
-        ("C4", "Qualification rejects malformed evidence", ["QAL-%02d" % i for i in range(1, 21)]),
+        (
+            "C1",
+            "Storage ownership isolation",
+            present(["STO-%02d" % i for i in range(1, 9)]) + families["R1-STO-"],
+        ),
+        (
+            "C2",
+            "Accounting and completion semantics",
+            present(["ACC-%02d" % i for i in range(1, 12)]),
+        ),
+        (
+            "C3",
+            "Visible source correctness",
+            present(["SRC-%02d" % i for i in range(1, 11)]) + families["R1-SRC-"],
+        ),
+        (
+            "C4",
+            "Qualification rejects malformed evidence",
+            present(["QAL-%02d" % i for i in range(1, 21)]) + families["R1-PRV-"],
+        ),
         (
             "C5",
             "Audit trail integrity",
-            ["AUD-%02d" % i for i in range(1, 13)] + ["SUP-D03-01", "SUP-D03-02"],
+            present(["AUD-%02d" % i for i in range(1, 13)])
+            + present(["SUP-D03-01", "SUP-D03-02"])
+            + families["R1-DEC-"]
+            + families["R1-MAP-"],
         ),
-        ("C6", "Performance thresholds", [f"AUD-D14-{i:02d}" for i in range(1, 7)]),
+        (
+            "C6",
+            "Performance thresholds",
+            present([f"AUD-D14-{i:02d}" for i in range(1, 7)]),
+        ),
     ]
     claim_rows = [
         {
@@ -572,6 +1202,11 @@ def main() -> int:
         )
     ]
     write_jsonl("decisions.jsonl", decisions)
+    if is_r1:
+        _write_obligation_map(PKG, by_case, {row["id"]: row["case_ids"] for row in claim_rows})
+        (PKG / "inventory.sha256").write_text(
+            sha(PKG / "inventory.json") + "  inventory.json\n", encoding="utf-8"
+        )
     print(
         json.dumps(
             {

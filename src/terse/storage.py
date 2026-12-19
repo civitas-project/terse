@@ -187,14 +187,29 @@ class WorkspaceStore:
     def __init__(self, root: Path, db_path: Path | None = None) -> None:
         self.root = root.resolve()
         self.state_dir = self.root / ".terse"
-        self._custom_db = db_path is not None
-        self.db_path = db_path.resolve() if db_path is not None else self.state_dir / "terse.db"
+        default_db = self.state_dir / "terse.db"
+        if db_path is None:
+            self.db_path = default_db
+            self._custom_db = False
+        else:
+            # Keep the operator's spelling (a final symlink name must stay
+            # visible to mutation-time verification), but ownership identity
+            # is the resolved database: an explicit path that aliases the
+            # default database is the default store, not a private namespace.
+            candidate = Path(os.path.abspath(db_path))
+            if candidate.resolve() == default_db.resolve():
+                self.db_path = default_db
+                self._custom_db = False
+            else:
+                self.db_path = candidate
+                self._custom_db = True
+        self._db_identity = self.db_path.resolve()
         if self._custom_db:
             # A custom database never owns its parent directory. Each database
             # gets an exclusive blob namespace derived from its resolved path,
             # so two databases in one parent cannot delete each other's bytes.
             self._blob_namespace = (
-                "db-" + hashlib.sha256(os.fsencode(str(self.db_path))).hexdigest()[:16]
+                "db-" + hashlib.sha256(os.fsencode(str(self._db_identity))).hexdigest()[:16]
             )
             self.blobs_dir = self.db_path.parent / "blobs" / self._blob_namespace
         else:
@@ -1219,6 +1234,10 @@ class WorkspaceStore:
                             ).fetchone()
                         )
                         if referenced is None:
+                            # Shared layout: a sibling database may own the
+                            # same bytes. Never queue an unproven shard.
+                            if self._blob_shared_state(name) != "free":
+                                continue
                             found.append(name)
                 finally:
                     os.close(sub_fd)
@@ -1256,10 +1275,15 @@ class WorkspaceStore:
                 ).fetchall()
                 queued_at = time.time()
                 for row in rows:
+                    digest = str(row["digest"])
+                    # A shared shard another database can still own is never
+                    # queued for deletion; ambiguity keeps it too.
+                    if self._blob_shared_state(digest) != "free":
+                        continue
                     conn.execute(
                         "INSERT OR IGNORE INTO pending_blob_deletions(digest, queued_at)"
                         " VALUES(?,?)",
-                        (str(row["digest"]), queued_at),
+                        (digest, queued_at),
                     )
                 conn.execute("DELETE FROM blobs WHERE digest NOT IN (SELECT digest FROM blob_refs)")
                 # Discover managed files with no association at all (crash
@@ -1332,6 +1356,11 @@ class WorkspaceStore:
                         conn.execute("DELETE FROM pending_blob_deletions WHERE digest=?", (digest,))
                         conn.commit()
                         return "resolved"
+                    if self._blob_shared_state(digest) != "free":
+                        # Another database may own the same shared bytes, or
+                        # ownership is ambiguous: keep them queued and visible.
+                        conn.rollback()
+                        return "pending"
                     try:
                         st = os.stat(digest, dir_fd=sub_fd, follow_symlinks=False)
                     except FileNotFoundError:
@@ -1422,40 +1451,23 @@ class WorkspaceStore:
                 os.unlink(name, dir_fd=dir_fd)
 
     def clear_all(self) -> None:
-        """Remove only this store's own state directory contents.
+        """Remove only state this store provably owns.
 
-        Refuses symlinked state directories and never descends into symlinked
-        subdirectories, so a planted symlink cannot redirect deletion outside
-        the workspace. Deletion is dirfd-relative throughout.
+        A parent path never establishes ownership. The default store removes
+        its own database, its SQLite sidecars and the shared blob shards that
+        its own association rows prove it owns; other databases, private
+        namespaces, unrelated files and ambiguous legacy shards stay. A custom
+        database removes only its database files and its exclusive namespace.
+        Symlinked or unverifiable targets are refused before mutation.
         """
         self._fts_ok = None  # the FTS tables are gone with the database
-        state = self.db_path.parent
+        if self._custom_db:
+            self._clear_custom_state()
+        else:
+            self._clear_default_state()
+
+    def _clear_custom_state(self) -> None:
         anchor, parts = self._anchor_parts()
-        if not self._custom_db:
-            try:
-                parent_fd = self._open_contained_dir(anchor, parts[:-1], create=False)
-            except FileNotFoundError:
-                return
-            except OSError as exc:
-                raise CorruptStoreError(f"symlinked state path refused: {exc}") from exc
-            try:
-                try:
-                    state_fd = os.open(parts[-1], self._DIR_FLAGS, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    return
-                except OSError as exc:
-                    raise CorruptStoreError(f"symlinked state directory refused: {state}") from exc
-                try:
-                    self._clear_dir_contents(state_fd)
-                finally:
-                    os.close(state_fd)
-                os.rmdir(parts[-1], dir_fd=parent_fd)
-            finally:
-                os.close(parent_fd)
-            return
-        # Custom db_path: the parent may hold unrelated files and other
-        # databases. Remove only this database's exclusive blob namespace and
-        # its database files; never clear or remove the parent.
         try:
             state_fd = self._open_contained_dir(anchor, parts, create=False)
         except FileNotFoundError:
@@ -1463,17 +1475,242 @@ class WorkspaceStore:
         except OSError as exc:
             raise CorruptStoreError(f"symlinked state path refused: {exc}") from exc
         try:
+            self._verify_db_files(state_fd)
             self._clear_owned_blob_root()
             for suffix in ("", "-wal", "-shm", "-journal"):
                 name = self.db_path.name + suffix
                 try:
                     st = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
-                except OSError:
+                except FileNotFoundError:
                     continue
+                except OSError as exc:
+                    raise CorruptStoreError(f"unverifiable state file {name}: {exc}") from exc
+                if stat_module.S_ISLNK(st.st_mode):
+                    raise CorruptStoreError(f"symlinked state file refused: {name}")
                 if stat_module.S_ISREG(st.st_mode):
                     os.unlink(name, dir_fd=state_fd)
         finally:
             os.close(state_fd)
+
+    def _clear_default_state(self) -> None:
+        anchor = self.root
+        name = self.state_dir.name
+        try:
+            parent_fd = os.open(anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError as exc:
+            raise CorruptStoreError(f"unverifiable workspace root: {exc}") from exc
+        try:
+            try:
+                state_fd = os.open(name, self._DIR_FLAGS, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise CorruptStoreError(
+                    f"symlinked state directory refused: {self.state_dir}"
+                ) from exc
+            try:
+                self._verify_db_files(state_fd)
+                self._purge_default_contents(state_fd)
+            finally:
+                os.close(state_fd)
+            # Remove the state directory only when nothing foreign remains.
+            with suppress(OSError):
+                os.rmdir(name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+
+    def _purge_default_contents(self, state_fd: int) -> None:
+        """Delete the default database and only the bytes it proves it owns."""
+        try:
+            st = os.stat(self.db_path.name, dir_fd=state_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            raise CorruptStoreError(f"unverifiable state database: {exc}") from exc
+        if st is not None and stat_module.S_ISREG(st.st_mode):
+            # Hold the database write lock while ownership is read and bytes
+            # are unlinked, so a concurrent association cannot be missed.
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    owned = self._owned_digests(conn)
+                    claims, ambiguous = self._sibling_database_claims(state_fd)
+                    self._reclaim_shared_blobs(state_fd, owned, None if ambiguous else claims)
+                finally:
+                    conn.rollback()
+        # Without a readable database there is no ownership record: shared
+        # bytes stay untouched. Only the default's own SQLite files go.
+        for suffix in ("-wal", "-shm", "-journal", ""):
+            name = self.db_path.name + suffix
+            try:
+                st = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise CorruptStoreError(f"unverifiable state file {name}: {exc}") from exc
+            if stat_module.S_ISLNK(st.st_mode):
+                raise CorruptStoreError(f"symlinked state file refused: {name}")
+            if stat_module.S_ISREG(st.st_mode):
+                os.unlink(name, dir_fd=state_fd)
+
+    @staticmethod
+    def _owned_digests(conn: sqlite3.Connection) -> set[str]:
+        """Digests this database's own rows prove it owns."""
+        tables = {
+            str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        owned: set[str] = set()
+        for table in ("blobs", "blob_refs", "pending_blob_deletions"):
+            if table in tables:
+                owned.update(str(row[0]) for row in conn.execute(f"SELECT digest FROM {table}"))
+        return owned
+
+    def _sibling_database_claims(self, state_fd: int) -> tuple[set[str], bool]:
+        """Digests claimed by other databases under the state directory.
+
+        Returns (claims, ambiguous). `ambiguous` is true when a database-like
+        entry could not be inspected, in which case no shared shard may be
+        deleted. Symlinks are never followed.
+        """
+        claims: set[str] = set()
+        ambiguous = False
+
+        def walk(dir_fd: int, prefix: tuple[str, ...]) -> None:
+            nonlocal ambiguous, claims
+            try:
+                names = sorted(os.listdir(dir_fd))
+            except OSError:
+                ambiguous = True
+                return
+            for name in names:
+                if name == "blobs" or name == self.db_path.name:
+                    continue
+                if name.startswith(self.db_path.name + "-"):
+                    continue
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    ambiguous = True
+                    continue
+                if stat_module.S_ISDIR(st.st_mode):
+                    try:
+                        child = os.open(name, self._DIR_FLAGS, dir_fd=dir_fd)
+                    except OSError:
+                        ambiguous = True
+                        continue
+                    try:
+                        walk(child, prefix + (name,))
+                    finally:
+                        os.close(child)
+                elif name.endswith(".db"):
+                    if not stat_module.S_ISREG(st.st_mode):
+                        ambiguous = True
+                        continue
+                    digests = self._database_digests(self.db_path.parent.joinpath(*prefix, name))
+                    if digests is None:
+                        ambiguous = True
+                    else:
+                        claims |= digests
+
+        walk(state_fd, ())
+        return claims, ambiguous
+
+    @staticmethod
+    def _database_digests(path: Path) -> set[str] | None:
+        """Read-only digest claims of one sibling database; None if unclear."""
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+        except sqlite3.Error:
+            return None
+        try:
+            tables = {
+                str(row[0])
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            found: set[str] = set()
+            for table in ("blobs", "blob_refs", "pending_blob_deletions"):
+                if table in tables:
+                    found.update(str(row[0]) for row in conn.execute(f"SELECT digest FROM {table}"))
+            return found
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def _blob_shared_state(self, digest: str) -> str:
+        """ "free", "claimed" or "ambiguous" for a shared-layout digest.
+
+        Custom databases own an exclusive namespace, so every digest is free.
+        """
+        if self._custom_db:
+            return "free"
+        try:
+            state_fd = self._state_dir_fd(create=False)
+        except FileNotFoundError:
+            return "free"
+        except OSError:
+            return "ambiguous"
+        try:
+            claims, ambiguous = self._sibling_database_claims(state_fd)
+        finally:
+            os.close(state_fd)
+        if ambiguous:
+            return "ambiguous"
+        return "claimed" if digest in claims else "free"
+
+    def _reclaim_shared_blobs(
+        self, state_fd: int, owned: set[str], claims: set[str] | None
+    ) -> None:
+        """Unlink shared shards proven owned and not claimed by a sibling.
+
+        `claims` is None when sibling ownership is ambiguous: nothing is
+        deleted in that case, because a parent path never proves ownership.
+        """
+        try:
+            blobs_fd = os.open("blobs", self._DIR_FLAGS, dir_fd=state_fd)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise CorruptStoreError(f"symlinked blob root refused: {exc}") from exc
+        try:
+            for prefix in sorted(os.listdir(blobs_fd)):
+                if len(prefix) != 2 or any(c not in "0123456789abcdef" for c in prefix):
+                    continue
+                try:
+                    st = os.stat(prefix, dir_fd=blobs_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat_module.S_ISDIR(st.st_mode):
+                    if stat_module.S_ISLNK(st.st_mode):
+                        raise CorruptStoreError(f"symlinked blob shard refused: {prefix}")
+                    continue
+                try:
+                    sub_fd = os.open(prefix, self._DIR_FLAGS, dir_fd=blobs_fd)
+                except OSError as exc:
+                    raise CorruptStoreError(f"symlinked blob shard refused: {prefix}") from exc
+                try:
+                    for name in sorted(os.listdir(sub_fd)):
+                        if name not in owned:
+                            continue
+                        if claims is not None and name in claims:
+                            continue
+                        if len(name) != 64 or not name.startswith(prefix):
+                            continue
+                        try:
+                            fst = os.stat(name, dir_fd=sub_fd, follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if not stat_module.S_ISREG(fst.st_mode):
+                            continue
+                        os.unlink(name, dir_fd=sub_fd)
+                finally:
+                    os.close(sub_fd)
+                with suppress(OSError):
+                    os.rmdir(prefix, dir_fd=blobs_fd)
+        finally:
+            os.close(blobs_fd)
+        with suppress(OSError):
+            os.rmdir("blobs", dir_fd=state_fd)
 
     def _clear_owned_blob_root(self) -> None:
         """Remove this database's blob namespace only; never a shared one."""
@@ -1482,15 +1719,15 @@ class WorkspaceStore:
             parent_fd = self._open_contained_dir(anchor, parts[:-1], create=False)
         except FileNotFoundError:
             return
-        except OSError:
-            return  # tampered container: refuse rather than recurse
+        except OSError as exc:
+            raise CorruptStoreError(f"symlinked blob container refused: {exc}") from exc
         try:
             try:
                 fd = os.open(parts[-1], self._DIR_FLAGS, dir_fd=parent_fd)
             except FileNotFoundError:
                 fd = -1
-            except OSError:
-                fd = -1  # symlinked namespace: never followed
+            except OSError as exc:
+                raise CorruptStoreError(f"symlinked blob namespace refused: {parts[-1]}") from exc
             if fd >= 0:
                 try:
                     self._clear_dir_contents(fd)

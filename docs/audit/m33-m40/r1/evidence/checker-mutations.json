@@ -1,0 +1,151 @@
+{
+ "mutations": {
+  "contradictory_verdicts": {
+   "expected": [
+    "contradictory verdicts"
+   ],
+   "rejected": true
+  },
+  "dangling_dependency": {
+   "expected": [
+    "dangling dependency"
+   ],
+   "rejected": true
+  },
+  "decision_duplicate": {
+   "expected": [
+    "duplicate decision"
+   ],
+   "rejected": true
+  },
+  "decision_empty": {
+   "expected": [
+    "claim_ids",
+    "blocking_claim_ids"
+   ],
+   "rejected": true
+  },
+  "decision_extra": {
+   "expected": [
+    "unknown or malformed configuration"
+   ],
+   "rejected": true
+  },
+  "decision_missing": {
+   "expected": [
+    "missing decision"
+   ],
+   "rejected": true
+  },
+  "decision_missing_blocker": {
+   "expected": [
+    "blocking_claim_ids"
+   ],
+   "rejected": true
+  },
+  "decision_missing_claim": {
+   "expected": [
+    "claim_ids"
+   ],
+   "rejected": true
+  },
+  "decision_null": {
+   "expected": [
+    "not a list of identities"
+   ],
+   "rejected": true
+  },
+  "decision_promotion": {
+   "expected": [
+    "promotion allowed"
+   ],
+   "rejected": true
+  },
+  "decision_simultaneous": {
+   "expected": [
+    "promotion allowed",
+    "defaults changed",
+    "claim_ids"
+   ],
+   "rejected": true
+  },
+  "decision_unknown": {
+   "expected": [
+    "unknown claim"
+   ],
+   "rejected": true
+  },
+  "decision_wrong_id": {
+   "expected": [
+    "does not match"
+   ],
+   "rejected": true
+  },
+  "decision_wrong_verdict": {
+   "expected": [
+    "stored verdict"
+   ],
+   "rejected": true
+  },
+  "duplicate_evidence": {
+   "expected": [
+    "duplicate evidence id"
+   ],
+   "rejected": true
+  },
+  "fabricated_pass": {
+   "expected": [
+    "selector did not resolve"
+   ],
+   "rejected": true
+  },
+  "mapping_foreign_key": {
+   "expected": [
+    "foreign case id"
+   ],
+   "rejected": true
+  },
+  "mapping_invalidated": {
+   "expected": [
+    "is invalidated"
+   ],
+   "rejected": true
+  },
+  "mapping_missing": {
+   "expected": [
+    "unmapped obligations"
+   ],
+   "rejected": true
+  },
+  "missing_supplemental": {
+   "expected": [
+    "missing mandatory case"
+   ],
+   "rejected": true
+  },
+  "removed_case": {
+   "expected": [
+    "missing cases"
+   ],
+   "rejected": true
+  },
+  "stale_artifact_hash": {
+   "expected": [
+    "stale artifact hash"
+   ],
+   "rejected": true
+  },
+  "swapped_evidence": {
+   "expected": [
+    "selector did not resolve"
+   ],
+   "rejected": true
+  },
+  "transitive_invalidation": {
+   "expected": [
+    "fabricated PASS over invalid"
+   ],
+   "rejected": true
+  }
+ }
+}

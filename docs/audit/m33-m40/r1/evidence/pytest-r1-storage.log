@@ -1,0 +1,48 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /home/da578/Documents/Projects/Python/terse-m33-m40/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /home/da578/Documents/Projects/Python/terse-m33-m40
+configfile: pyproject.toml
+plugins: anyio-4.16.0, hypothesis-6.170.33, platformdirs-4.14.9, cov-7.1.0
+collecting ... collected 37 items
+
+tests/test_r1_purge_ownership.py::test_default_purge_keeps_nested_database_bytes_and_working_db PASSED [  2%]
+tests/test_r1_purge_ownership.py::test_reversed_roles_custom_purge_keeps_default_database PASSED [  5%]
+tests/test_r1_purge_ownership.py::test_internal_and_external_siblings_survive_default_purge[internal] PASSED [  8%]
+tests/test_r1_purge_ownership.py::test_internal_and_external_siblings_survive_default_purge[external] PASSED [ 10%]
+tests/test_r1_purge_ownership.py::test_identical_bytes_stay_with_the_surviving_database PASSED [ 13%]
+tests/test_r1_purge_ownership.py::test_legacy_shared_shard_claimed_by_sibling_is_kept PASSED [ 16%]
+tests/test_r1_purge_ownership.py::test_unowned_legacy_shard_is_never_deleted PASSED [ 18%]
+tests/test_r1_purge_ownership.py::test_default_only_state_directory_is_removed PASSED [ 21%]
+tests/test_r1_purge_ownership.py::test_purge_refuses_symlinked_database_file_before_mutation PASSED [ 24%]
+tests/test_r1_purge_ownership.py::test_symlinked_shard_is_refused_and_target_kept PASSED [ 27%]
+tests/test_r1_purge_ownership.py::test_interrupted_cleanup_is_reclaimed_by_purge PASSED [ 29%]
+tests/test_r1_purge_ownership.py::test_concurrent_default_purge_never_deletes_sibling_bytes PASSED [ 32%]
+tests/test_r1_purge_ownership.py::test_default_expiry_never_claims_sibling_legacy_shard PASSED [ 35%]
+tests/test_r1_purge_ownership.py::test_custom_path_aliasing_the_default_database_has_default_ownership PASSED [ 37%]
+tests/test_r1_purge_ownership.py::test_custom_symlink_alias_is_refused PASSED [ 40%]
+tests/test_storage_ownership.py::test_clear_all_keeps_other_database_with_identical_bytes PASSED [ 43%]
+tests/test_storage_ownership.py::test_clear_all_keeps_other_database_both_orders PASSED [ 45%]
+tests/test_storage_ownership.py::test_expiry_is_isolated_between_databases PASSED [ 48%]
+tests/test_storage_ownership.py::test_legacy_shared_blob_recovers_but_is_never_deleted PASSED [ 51%]
+tests/test_storage_ownership.py::test_clear_all_refuses_symlinked_namespace_and_keeps_target PASSED [ 54%]
+tests/test_storage_ownership.py::test_concurrent_clear_and_put_keep_other_database PASSED [ 56%]
+tests/test_storage_ownership.py::test_interrupted_write_temporary_is_removed_only_inside_namespace PASSED [ 59%]
+tests/test_storage_ownership.py::test_default_store_keeps_its_state_directory_behavior PASSED [ 62%]
+tests/test_storage_hardening.py::test_clear_all_with_external_db_path_keeps_unrelated_entries PASSED [ 64%]
+tests/test_storage_hardening.py::test_generation_on_fresh_store_is_zero PASSED [ 67%]
+tests/test_storage_hardening.py::test_corrupt_schema_version_is_reported_as_corrupt_store PASSED [ 70%]
+tests/test_storage_hardening.py::test_purge_all_then_index_again_on_same_service PASSED [ 72%]
+tests/test_storage_hardening.py::test_corrupt_generation_value_reports_corrupt_store PASSED [ 75%]
+tests/test_storage_hardening.py::test_blob_fifo_read_never_blocks PASSED [ 78%]
+tests/test_residual_b06.py::test_b06_symlinked_state_dir_refused_outside_untouched PASSED [ 81%]
+tests/test_residual_b06.py::test_b06_symlinked_db_file_refused PASSED    [ 83%]
+tests/test_residual_b06.py::test_b06_symlinked_wal_sidecar_refused PASSED [ 86%]
+tests/test_residual_b06.py::test_b06_symlinked_blob_subdir_refused PASSED [ 89%]
+tests/test_residual_b06.py::test_b06_symlinked_blob_file_not_unlinked_by_purge PASSED [ 91%]
+tests/test_residual_b06.py::test_b06_clear_all_never_descends_symlinked_subdir PASSED [ 94%]
+tests/test_residual_b06.py::test_b06_clear_all_symlinked_state_dir_refused PASSED [ 97%]
+tests/test_residual_b06.py::test_b06_uninstall_never_rmdirs_through_symlinked_plugin_dir PASSED [100%]
+
+============================== 37 passed in 2.13s ==============================

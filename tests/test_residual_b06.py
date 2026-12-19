@@ -106,8 +106,11 @@ def test_b06_clear_all_never_descends_symlinked_subdir(tmp_path: Path) -> None:
     link = store.db_path.parent / "planted"
     link.symlink_to(outside, target_is_directory=True)
     store.clear_all()
+    # R1: the planted link is unrelated, unowned state: it is never followed
+    # or deleted, so the state directory stays until a later owned purge.
     assert (outside / "keep.txt").read_text() == "keep"
-    assert not store.db_path.parent.exists()
+    assert link.is_symlink()
+    assert not store.db_path.exists()
 
 
 def test_b06_clear_all_symlinked_state_dir_refused(tmp_path: Path) -> None:

@@ -6,8 +6,10 @@ import sqlite3
 import threading
 from pathlib import Path
 
+import pytest
+
 from terse.application import TerseService
-from terse.storage import WorkspaceStore
+from terse.storage import CorruptStoreError, WorkspaceStore
 
 
 def _stores(root: Path, ws: Path) -> tuple[WorkspaceStore, WorkspaceStore]:
@@ -105,10 +107,12 @@ def test_clear_all_refuses_symlinked_namespace_and_keeps_target(tmp_path) -> Non
     a.blobs_dir.parent.mkdir(parents=True, exist_ok=True)
     a.blobs_dir.symlink_to(outside, target_is_directory=True)
 
-    a.clear_all()
+    # R1: unsafe ambiguity is refused explicitly before any mutation.
+    with pytest.raises(CorruptStoreError):
+        a.clear_all()
 
     assert (outside / "keep.txt").read_text() == "keep"
-    assert not a.db_path.exists()
+    assert a.db_path.exists()
 
 
 def test_concurrent_clear_and_put_keep_other_database(tmp_path) -> None:

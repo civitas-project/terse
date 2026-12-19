@@ -1,0 +1,32 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /home/da578/Documents/Projects/Python/terse-m33-m40/.venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /home/da578/Documents/Projects/Python/terse-m33-m40
+configfile: pyproject.toml
+plugins: anyio-4.16.0, hypothesis-6.170.33, platformdirs-4.14.9, cov-7.1.0
+collecting ... collected 21 items
+
+tests/test_r1_decision_integrity.py::test_structural_positive_control_is_accepted PASSED [  4%]
+tests/test_r1_decision_integrity.py::test_each_missing_configuration_is_reported[oneshot:legacy] PASSED [  9%]
+tests/test_r1_decision_integrity.py::test_each_missing_configuration_is_reported[oneshot:adaptive] PASSED [ 14%]
+tests/test_r1_decision_integrity.py::test_each_missing_configuration_is_reported[worker:legacy] PASSED [ 19%]
+tests/test_r1_decision_integrity.py::test_each_missing_configuration_is_reported[worker:adaptive] PASSED [ 23%]
+tests/test_r1_decision_integrity.py::test_extra_configuration_is_rejected PASSED [ 28%]
+tests/test_r1_decision_integrity.py::test_duplicate_configuration_is_rejected PASSED [ 33%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[missing-claim] PASSED [ 38%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[duplicate-claim] PASSED [ 42%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[unknown-claim] PASSED [ 47%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[missing-blocker] PASSED [ 52%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[promotion] PASSED [ 57%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[empty-claims] PASSED [ 61%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[null-claims] PASSED [ 66%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[wrong-blocker-type] PASSED [ 71%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[wrong-id] PASSED [ 76%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[wrong-verdict] PASSED [ 80%]
+tests/test_r1_decision_integrity.py::test_one_identity_mutation_is_rejected[defaults] PASSED [ 85%]
+tests/test_r1_decision_integrity.py::test_simultaneous_failures_keep_every_reason PASSED [ 90%]
+tests/test_r1_decision_integrity.py::test_promotion_is_refused_when_the_blocker_is_unknown PASSED [ 95%]
+tests/test_r1_decision_integrity.py::test_decision_is_recomputed_from_the_claims_not_the_label PASSED [100%]
+
+============================== 21 passed in 0.95s ==============================

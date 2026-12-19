@@ -37,6 +37,12 @@ REQUIRED_DECISIONS = (
     "worker:legacy",
     "worker:adaptive",
 )
+REQUIRED_CLAIM_IDS = ("C1", "C2", "C3", "C4", "C5", "C6")
+REQUIRED_BLOCKER_IDS = ("C7",)
+# Domains reopened by this assignment (or preserved with mandatory regression
+# coverage): an obligation there cannot be excluded by disposition.
+REOPENED_DOMAINS = frozenset({"D01", "D02", "D03", "D05", "D07", "D08", "D09", "D10", "D14"})
+ALLOWED_DISPOSITIONS = frozenset({"unchanged-outside-r1-scope", "unproven-live"})
 CASE_FIELDS = (
     "parent",
     "precondition",
@@ -419,32 +425,153 @@ def check_claims(
 
 def check_decisions(pkg: Path, claims: dict[str, dict[str, Any]], problems: Problems) -> None:
     data = rows(pkg / "decisions.jsonl")
-    by_config = {row.get("configuration"): row for row in data}
-    if len(by_config) != len(data):
-        problems.add("decisions", "duplicate configuration decision")
-    for required in REQUIRED_DECISIONS:
-        if required not in by_config:
-            problems.add("decisions", f"missing decision {required}")
+    seen: dict[str, int] = {}
     for row in data:
+        if not isinstance(row, dict):
+            problems.add("decisions", "decision row is not an object")
+            continue
+        configuration = row.get("configuration")
+        if not isinstance(configuration, str) or configuration not in REQUIRED_DECISIONS:
+            problems.add("decisions", f"unknown or malformed configuration {configuration!r}")
+            continue
+        seen[configuration] = seen.get(configuration, 0) + 1
+    for required in REQUIRED_DECISIONS:
+        count = seen.get(required, 0)
+        if count == 0:
+            problems.add("decisions", f"missing decision {required}")
+        elif count > 1:
+            problems.add("decisions", f"duplicate decision {required}")
+    for row in data:
+        if not isinstance(row, dict):
+            continue
         label = row.get("configuration")
-        if row.get("defaults_changed"):
+        if not isinstance(label, str) or label not in REQUIRED_DECISIONS:
+            continue
+        if row.get("defaults_changed") is not False:
             problems.add("decisions", f"{label}: defaults changed")
+        if row.get("id") != f"DEC-{label.replace(':', '-')}":
+            problems.add("decisions", f"{label}: decision id {row.get('id')!r} does not match")
         status = row.get("status")
         if status not in ("PASS", "FAIL", "UNPROVEN"):
             problems.add("decisions", f"{label}: invalid status {status!r}")
-        referenced = [claims.get(cid) for cid in row.get("claim_ids") or []]
-        blocking = [claims.get(cid) for cid in row.get("blocking_claim_ids") or []]
+        raw_claims = row.get("claim_ids")
+        raw_blockers = row.get("blocking_claim_ids")
+        if not _identities(raw_claims):
+            problems.add("decisions", f"{label}: claim_ids is not a list of identities")
+            continue
+        if not _identities(raw_blockers):
+            problems.add("decisions", f"{label}: blocking_claim_ids is not a list of identities")
+            continue
+        if sorted(raw_claims) != list(REQUIRED_CLAIM_IDS):
+            problems.add(
+                "decisions",
+                f"{label}: claim_ids {raw_claims!r} are not exactly {list(REQUIRED_CLAIM_IDS)!r}",
+            )
+        if sorted(raw_blockers) != list(REQUIRED_BLOCKER_IDS):
+            problems.add(
+                "decisions",
+                f"{label}: blocking_claim_ids {raw_blockers!r} are not exactly "
+                f"{list(REQUIRED_BLOCKER_IDS)!r}",
+            )
+        referenced = [claims.get(cid) for cid in raw_claims]
+        blocking = [claims.get(cid) for cid in raw_blockers]
         if any(claim is None for claim in referenced + blocking):
             problems.add("decisions", f"{label}: unknown claim")
             continue
-        if row.get("promotion_allowed") and any(
-            claim.get("status") != "PASS" for claim in referenced + blocking
+        computed = _claim_verdict([claim for claim in referenced if claim is not None])
+        if status != computed:
+            problems.add(
+                "decisions", f"{label}: stored verdict {status} but claims compute {computed}"
+            )
+        promotion = row.get("promotion_allowed")
+        if not isinstance(promotion, bool):
+            problems.add("decisions", f"{label}: promotion_allowed is not a boolean")
+        elif promotion and (
+            sorted(raw_claims) != list(REQUIRED_CLAIM_IDS)
+            or sorted(raw_blockers) != list(REQUIRED_BLOCKER_IDS)
+            or any(claim.get("status") != "PASS" for claim in referenced + blocking)
         ):
-            problems.add("decisions", f"{label}: promotion allowed over a non-PASS claim")
-        if status == "PASS" and any(claim.get("status") != "PASS" for claim in referenced):
-            problems.add("decisions", f"{label}: PASS over a non-PASS claim")
+            problems.add(
+                "decisions", f"{label}: promotion allowed without complete passing evidence"
+            )
         if status == "UNPROVEN" and _empty(row.get("reason")):
             problems.add("decisions", f"{label}: UNPROVEN without a reason")
+
+
+def _identities(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and all(isinstance(item, str) and bool(item.strip()) for item in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def _claim_verdict(claims: list[dict[str, Any]]) -> str:
+    statuses = [claim.get("status") for claim in claims]
+    if statuses and all(status == "PASS" for status in statuses):
+        return "PASS"
+    if any(status == "FAIL" for status in statuses):
+        return "FAIL"
+    return "UNPROVEN"
+
+
+def check_obligation_map(
+    pkg: Path,
+    obligation_ids: set[str],
+    by_case: dict[str, list[dict[str, Any]]],
+    final: dict[str, str],
+    problems: Problems,
+) -> None:
+    path = pkg / "obligation_map.jsonl"
+    if not path.is_file():
+        problems.add("mapping", "obligation_map.jsonl is missing")
+        return
+    data = rows(path)
+    ids = [row.get("obligation_id") for row in data]
+    if len(set(ids)) != len(ids):
+        problems.add("mapping", "duplicate obligation mapping")
+    missing = sorted(obligation_ids - set(ids))
+    extra = sorted(set(ids) - obligation_ids)
+    if missing:
+        problems.add("mapping", f"unmapped obligations {', '.join(missing)}")
+    if extra:
+        problems.add("mapping", f"unknown obligations {', '.join(extra)}")
+    for row in data:
+        label = row.get("obligation_id")
+        if label not in obligation_ids:
+            continue
+        case_ids = row.get("case_ids")
+        evidence_ids = row.get("evidence_ids")
+        disposition = row.get("disposition")
+        if case_ids is None or case_ids == []:
+            if disposition not in ALLOWED_DISPOSITIONS:
+                problems.add("mapping", f"{label}: unauthorized exclusion {disposition!r}")
+            elif _empty(row.get("justification")):
+                problems.add("mapping", f"{label}: exclusion without justification")
+            elif label.split("-")[1] in REOPENED_DOMAINS:
+                problems.add("mapping", f"{label}: excluded in a reopened domain")
+            if evidence_ids:
+                problems.add("mapping", f"{label}: evidence without case ids")
+            continue
+        if not isinstance(case_ids, list) or not all(
+            isinstance(case, str) and case.strip() for case in case_ids
+        ):
+            problems.add("mapping", f"{label}: malformed case ids")
+            continue
+        if disposition is not None:
+            problems.add("mapping", f"{label}: both a mapping and a disposition")
+        for case_id in case_ids:
+            if case_id not in by_case:
+                problems.add("mapping", f"{label}: foreign case id {case_id}")
+            elif final.get(case_id) != "VALID":
+                problems.add("mapping", f"{label}: case {case_id} is invalidated")
+        expected = {
+            record.get("evidence_id") for case_id in case_ids for record in by_case.get(case_id, [])
+        }
+        if not isinstance(evidence_ids, list) or set(evidence_ids) != expected:
+            problems.add("mapping", f"{label}: evidence ids are not the mapped cases' evidence")
+        if len(case_ids) > 1 and _empty(row.get("explanation")):
+            problems.add("mapping", f"{label}: many-to-many mapping without an explanation")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -486,6 +613,7 @@ def main(argv: list[str] | None = None) -> int:
     final = propagate_dependencies(by_case, problems)
     claims = check_claims(pkg, by_case, final, problems)
     check_decisions(pkg, claims, problems)
+    check_obligation_map(pkg, obligation_ids, by_case, final, problems)
     result = {
         "ok": not problems.items,
         "problems": problems.items,
