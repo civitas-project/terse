@@ -218,16 +218,33 @@ def _tree_identity() -> tuple[str, str] | None:
     return head.decode().strip(), h.hexdigest()
 
 
+def _command_version(executable: str | None, *, split_index: int | None = None) -> str:
+    if not executable:
+        return "unavailable"
+    try:
+        proc = subprocess.run([executable, "--version"], capture_output=True, text=True)
+    except OSError:
+        return "unavailable"
+    if proc.returncode != 0:
+        return "unavailable"
+    output = proc.stdout.strip()
+    if not output:
+        return "unavailable"
+    if split_index is None:
+        return output
+    parts = output.split()
+    if split_index >= len(parts):
+        return "unavailable"
+    return parts[split_index]
+
+
 def _runtime_versions() -> dict[str, Any]:
+    uv = shutil.which("uv")
     bun = shutil.which("bun")
     return {
         "python": platform.python_version(),
-        "uv": subprocess.run(["uv", "--version"], capture_output=True, text=True).stdout.split()[1]
-        if shutil.which("uv")
-        else "unavailable",
-        "bun": subprocess.run([bun, "--version"], capture_output=True, text=True).stdout.strip()
-        if bun
-        else "unavailable",
+        "uv": _command_version(uv, split_index=1),
+        "bun": _command_version(bun),
         "host": f"{platform.system()}-{platform.machine()}",
         "cpu": platform.processor() or platform.machine(),
     }
@@ -2698,13 +2715,67 @@ def _sequential_performance(
         if not supported:
             continue
         raw = raw_blocks.get(workload, [])
+        reused_cells: dict[str, dict[str, Any]] = {}
+        remaining_supported: list[str] = []
+        for cell in supported:
+            metric = _split_cell(cell)[1]
+            entry = (recorded.get(workload) or {}).get(metric)
+            if isinstance(entry, dict) and entry.get("reused") is True:
+                reused_cells[cell] = entry
+            else:
+                remaining_supported.append(cell)
+
+        for cell, entry in reused_cells.items():
+            metric = _split_cell(cell)[1]
+            source_raw = (
+                entry.get("source_blocks") if isinstance(entry.get("source_blocks"), list) else raw
+            )
+            if not source_raw:
+                problems.append(f"{cell}: reused evidence source could not be verified")
+                cells[cell] = {
+                    "status": "UNPROVEN",
+                    "reason": "reused evidence source could not be verified",
+                    "reused": True,
+                }
+                continue
+            source_problems = _blocks_problems(source_raw)
+            if source_problems:
+                problems.extend(f"{workload}: {problem}" for problem in source_problems)
+                cells[cell] = {
+                    "status": "UNPROVEN",
+                    "reason": "malformed raw blocks",
+                    "reused": True,
+                }
+                continue
+            reuse_error = _verify_reused_cell(cell, workload, entry, source_raw, policy, evidence)
+            if reuse_error is not None:
+                problems.append(f"{cell}: {reuse_error}")
+                cells[cell] = {
+                    "status": "UNPROVEN",
+                    "reason": reuse_error,
+                    "reused": True,
+                }
+                continue
+            parsed_source = _parse_blocks(source_raw)
+            recomputed_reuse = _cell_status(
+                metric,
+                parsed_source,
+                policy["error_allocation"][cell],
+                policy["baseline"],
+                policy["candidate"],
+            )
+            recomputed_reuse["reused"] = True
+            cells[cell] = recomputed_reuse
+
+        if not remaining_supported:
+            continue
         if not raw:
-            for cell in supported:
+            for cell in remaining_supported:
                 cells[cell] = {"status": "UNPROVEN", "reason": "no blocks collected"}
             continue
         block_problems = _blocks_problems(raw)
         parsed = _parse_blocks(raw) if not block_problems else []
-        for cell in supported:
+        for cell in remaining_supported:
             metric = _split_cell(cell)[1]
             entry = (recorded.get(workload) or {}).get(metric)
             if not isinstance(entry, dict):
@@ -3323,6 +3394,58 @@ def _collect_smoke(
     }
 
 
+def _settle_arm_attempt(
+    budget: dict[str, Any],
+    attempts: list[dict[str, Any]],
+    *,
+    workload: str,
+    block_index: int,
+    transport: str,
+    attempt_id: str,
+    arm_start: float,
+    arm_requests: int,
+    arm_starts: int,
+    run: dict[str, Any] | None,
+    aborted: str | None,
+) -> None:
+    """Reconcile a dispatched arm attempt in budget and attempt history."""
+    arm_wall = max(0.0, time.monotonic() - arm_start)
+    budget["used"]["wall_seconds"] += arm_wall
+    if run is None:
+        budget["used"]["requests"] += arm_requests
+        budget["used"]["process_starts"] += arm_starts
+        attempts.append(
+            {
+                "workload": workload,
+                "block": block_index,
+                "arm": transport,
+                "attempt_id": attempt_id,
+                "status": "failed",
+                "requests": arm_requests,
+                "process_starts": arm_starts,
+                "wall_s": arm_wall,
+            }
+        )
+        return
+    req_count = len(run.get("records", []))
+    starts = int(run.get("process_starts", arm_starts))
+    budget["used"]["requests"] += req_count
+    budget["used"]["process_starts"] += starts
+    if aborted is not None:
+        attempts.append(
+            {
+                "workload": workload,
+                "block": block_index,
+                "arm": transport,
+                "attempt_id": attempt_id,
+                "status": "verification_failed",
+                "requests": req_count,
+                "process_starts": starts,
+                "wall_s": arm_wall,
+            }
+        )
+
+
 def _collect_sequential(
     work: Path,
     ws: Path,
@@ -3372,9 +3495,20 @@ def _collect_sequential(
         resume_errors = _budget_problems(resume, policy, blocks)
         if resume_errors:
             raise ValueError(f"invalid resumed checkpoint: {'; '.join(resume_errors)}")
-        ledger_errors = _resume_ledger_problems(resume, policy, blocks)
-        if ledger_errors:
-            raise ValueError(f"invalid resumed alpha_ledger: {'; '.join(ledger_errors)}")
+        max_wall = float(caps["max_wall_seconds"])
+        used_wall = float(resumed_used["wall_seconds"])
+        is_minimal_terminal = (
+            resumed_used["blocks"] == 0
+            and resumed_used["requests"] == 0
+            and resumed_used["process_starts"] == 0
+            and total_resumed_blocks == 0
+            and not attempts
+            and used_wall >= max_wall
+        )
+        if not is_minimal_terminal:
+            ledger_errors = _resume_ledger_problems(resume, policy, blocks)
+            if ledger_errors:
+                raise ValueError(f"invalid resumed alpha_ledger: {'; '.join(ledger_errors)}")
     max_wall = float(caps["max_wall_seconds"])
     used_wall = float(budget["used"]["wall_seconds"])
     remaining_wall = max(0.0, max_wall - used_wall)
@@ -3386,10 +3520,19 @@ def _collect_sequential(
             stop[workload] = "no policy allocation"
             continue
         current = cells.setdefault(workload, {})
+        prev_blocks = (
+            ((previous.get("blocks") or {}).get(workload) or [])
+            if isinstance(previous, dict)
+            else []
+        )
+        prev_versions = previous.get("versions") if isinstance(previous, dict) else None
+        prev_policy_sha = previous.get("policy_sha256") if isinstance(previous, dict) else None
+        prev_oracle = previous.get("oracle") if isinstance(previous, dict) else None
         for cell, entry in _reusable_cells(previous, policy, workload, supported).items():
             metric = _split_cell(cell)[1]
             if (current.get(metric) or {}).get("status") == "PASS":
                 continue
+            raw_digest = hashlib.sha256(_serialize_report(prev_blocks).encode()).hexdigest()
             current[metric] = {
                 "status": "PASS",
                 "reason": "reused evidence for unchanged dependencies",
@@ -3399,6 +3542,18 @@ def _collect_sequential(
                 "dependencies": entry.get("dependencies"),
                 "original_revision": entry.get("original_revision"),
                 "source_evidence_sha256": entry.get("source_evidence_sha256"),
+                "source_blocks": list(prev_blocks),
+                "source_manifest": {
+                    "raw_blocks_sha256": raw_digest,
+                    "source_evidence_sha256": entry.get("source_evidence_sha256"),
+                    "original_revision": entry.get("original_revision"),
+                    "dependencies": entry.get("dependencies"),
+                    "versions": prev_versions,
+                    "policy_sha256": prev_policy_sha,
+                    "oracle": prev_oracle,
+                    "workload": workload,
+                    "covered_cells": [cell],
+                },
             }
             reuse.append(
                 {
@@ -3483,6 +3638,7 @@ def _collect_sequential(
                 if remaining <= 0.0:
                     aborted = f"{transport}: monotonic deadline reached"
                     break
+                attempt_id = f"{workload}:{index}:{transport}"
                 arm_start = time.monotonic()
                 run: dict[str, Any] | None = None
                 try:
@@ -3511,39 +3667,19 @@ def _collect_sequential(
                     aborted = f"{transport}: {error}"
                     break
                 finally:
-                    arm_wall = max(0.0, time.monotonic() - arm_start)
-                    budget["used"]["wall_seconds"] += arm_wall
-                    if run is not None:
-                        req_count = len(run.get("records", []))
-                        starts = int(run.get("process_starts", arm_starts))
-                        budget["used"]["requests"] += req_count
-                        budget["used"]["process_starts"] += starts
-                        if aborted is not None:
-                            attempts.append(
-                                {
-                                    "workload": workload,
-                                    "block": index,
-                                    "arm": transport,
-                                    "status": "verification_failed",
-                                    "requests": req_count,
-                                    "process_starts": starts,
-                                    "wall_s": arm_wall,
-                                }
-                            )
-                    else:
-                        budget["used"]["requests"] += arm_requests
-                        budget["used"]["process_starts"] += arm_starts
-                        attempts.append(
-                            {
-                                "workload": workload,
-                                "block": index,
-                                "arm": transport,
-                                "status": "failed",
-                                "requests": arm_requests,
-                                "process_starts": arm_starts,
-                                "wall_s": arm_wall,
-                            }
-                        )
+                    _settle_arm_attempt(
+                        budget,
+                        attempts,
+                        workload=workload,
+                        block_index=index,
+                        transport=transport,
+                        attempt_id=attempt_id,
+                        arm_start=arm_start,
+                        arm_requests=arm_requests,
+                        arm_starts=arm_starts,
+                        run=run,
+                        aborted=aborted,
+                    )
                 records = [record for record in run["records"] if not record.get("warmup")]
                 arms[transport] = {
                     "samples": [record["latencyMs"] for record in records],
@@ -3561,6 +3697,7 @@ def _collect_sequential(
                             "workload": workload,
                             "block": index,
                             "arm": done_arm,
+                            "attempt_id": f"{workload}:{index}:{done_arm}",
                             "status": "partial_block",
                             "requests": arm_data["requests"] + arm_data["warmup_requests"],
                             "process_starts": arm_data["process_starts"],
