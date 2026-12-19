@@ -40,7 +40,7 @@ from pathlib import Path
 from terse.core.information import Relation, SourceSpan, SymbolRecord
 from terse.core.lifecycle import Checkpoint
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -368,19 +368,20 @@ class WorkspaceStore:
                         f"unsupported schema_version {row[0]!r} (expected {SCHEMA_VERSION})"
                     ) from None
                 if version == SCHEMA_VERSION:
-                    # Fast path: the current schema is already installed. This
-                    # runs on every store operation, so the DDL script (14
-                    # CREATE IF NOT EXISTS statements) is skipped.
-                    pass
-                elif version in (1, 2, 3):
+                    has_ownership = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='blob_ownership'"
+                    ).fetchone()
+                    if has_ownership is None:
+                        conn.executescript(SCHEMA)
+                    self._ensure_blob_ownership_columns(conn)
+                elif version in (1, 2):
                     # Older stores may lack newer tables: recreate the current
                     # schema before migrating them.
                     conn.executescript(SCHEMA)
                     if version == 1:
                         self._migrate_v1_to_v2(conn)
-                    if version in (1, 2):
-                        self._migrate_v2_to_v3(conn)
-                    self._migrate_v3_to_v4(conn)
+                    self._migrate_v2_to_v3(conn)
+                    self._ensure_blob_ownership_columns(conn)
                 else:
                     raise CorruptStoreError(
                         f"unsupported schema_version {row[0]} (expected {SCHEMA_VERSION})"
@@ -417,21 +418,17 @@ class WorkspaceStore:
             " WHERE expires_at IS NULL OR expires_at=0"
         )
         conn.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', '3')"
-            " ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(SCHEMA_VERSION),),
         )
 
-    def _migrate_v3_to_v4(self, conn: sqlite3.Connection) -> None:
+    def _ensure_blob_ownership_columns(self, conn: sqlite3.Connection) -> None:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(blob_ownership)").fetchall()}
         if "st_dev" not in cols:
             conn.execute("ALTER TABLE blob_ownership ADD COLUMN st_dev INTEGER")
         if "st_ino" not in cols:
             conn.execute("ALTER TABLE blob_ownership ADD COLUMN st_ino INTEGER")
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
-            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (str(SCHEMA_VERSION),),
-        )
 
     _FTS_CREATE = (
         "CREATE VIRTUAL TABLE IF NOT EXISTS {name}"
@@ -980,7 +977,9 @@ class WorkspaceStore:
         self._owned_temps.pop((prefix, name), None)
         return True
 
-    def _ensure_blob_bytes(self, digest: str, data: bytes) -> tuple[bool, tuple[int, int] | None]:
+    def _ensure_blob_bytes(
+        self, digest: str, data: bytes, *, allow_repair: bool = False
+    ) -> tuple[bool, tuple[int, int] | None]:
         """Make the blob file exist with exactly `data`, verifying reuse.
 
         A pre-existing content-addressed file is reused only after its digest
@@ -1008,9 +1007,10 @@ class WorkspaceStore:
                 if hashlib.sha256(existing).hexdigest() == digest:
                     os.fsync(sub_fd)  # entry durable before the association commits
                     return False, None
-                raise CorruptStoreError(
-                    f"existing blob content differs from expected digest {digest}"
-                )
+                if not allow_repair:
+                    raise CorruptStoreError(
+                        f"existing blob content differs from expected digest {digest}"
+                    )
             for _attempt in range(8):
                 candidate = f".tmp-{secrets.token_hex(8)}"
                 try:
@@ -1068,7 +1068,19 @@ class WorkspaceStore:
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                created_by_terse, created_id = self._ensure_blob_bytes(digest, data)
+                known = (
+                    conn.execute(
+                        "SELECT 1 FROM blob_ownership WHERE digest=? LIMIT 1", (digest,)
+                    ).fetchone()
+                    is not None
+                    or conn.execute(
+                        "SELECT 1 FROM blobs WHERE digest=? LIMIT 1", (digest,)
+                    ).fetchone()
+                    is not None
+                )
+                created_by_terse, created_id = self._ensure_blob_bytes(
+                    digest, data, allow_repair=known
+                )
                 if created_by_terse and created_id is not None:
                     conn.execute(
                         "INSERT OR IGNORE INTO blob_ownership(digest, created_at, st_dev, st_ino)"
