@@ -1030,6 +1030,7 @@ def test_positive_reuse_with_valid_source_manifest_recomputes_without_measuremen
     original["cells"]["short_pass"]["p50_delta"] = _valid_reused_entry(
         raw, policy, "short_pass", "short_pass/p50_delta"
     )
+    trusted_sha256 = BENCH.hashlib.sha256(BENCH._serialize_report(original).encode()).hexdigest()
     reloaded_original = json.loads(BENCH._serialize_report(original))
 
     def forbidden(*_args: Any, **_kwargs: Any) -> Any:
@@ -1050,7 +1051,7 @@ def test_positive_reuse_with_valid_source_manifest_recomputes_without_measuremen
     evidence = _evidence([], policy)
     evidence["blocks"] = {}
     evidence["cells"] = collected["cells"]
-    result = BENCH._sequential_performance(evidence, policy)
+    result = BENCH._sequential_performance(evidence, policy, expected_reuse_sha256=trusted_sha256)
     assert not any("short_pass/p50_delta" in p for p in result["problems"])
     assert result["cells"]["short_pass/p50_delta"]["reused"] is True
     assert result["cells"]["short_pass/p50_delta"]["status"] == "PASS"
@@ -1069,6 +1070,7 @@ def test_mutated_source_without_updated_manifest_is_rejected(
     original["cells"]["short_pass"]["p50_delta"] = _valid_reused_entry(
         raw, policy, "short_pass", "short_pass/p50_delta"
     )
+    trusted_sha256 = BENCH.hashlib.sha256(BENCH._serialize_report(original).encode()).hexdigest()
     reloaded_original = json.loads(BENCH._serialize_report(original))
     reloaded_original["blocks"]["short_pass"] = _blocks(4, baseline=100.0, candidate=25.0)
 
@@ -1090,7 +1092,7 @@ def test_mutated_source_without_updated_manifest_is_rejected(
     evidence = _evidence([], policy)
     evidence["blocks"] = {}
     evidence["cells"] = collected["cells"]
-    result = BENCH._sequential_performance(evidence, policy)
+    result = BENCH._sequential_performance(evidence, policy, expected_reuse_sha256=trusted_sha256)
     assert result["cells"]["short_pass/p50_delta"]["status"] == "UNPROVEN"
     assert any("raw artifact digest mismatch" in p for p in result["problems"])
 
@@ -1274,8 +1276,8 @@ def test_cli_qualify_positive_control_returns_zero(
         ),
         (
             "ineligible_reuse",
-            "unqualified",
-            ("performance short_pass/p50_delta:",),
+            "insufficient evidence",
+            ("short_pass/p50_delta: reused evidence has no independent expected source digest",),
         ),
         (
             "absent_hook",
@@ -1318,7 +1320,11 @@ def test_cli_qualify_negative_controls_return_nonzero(
     if fault == "recovery_failed":
         collected["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
     elif fault == "ineligible_reuse":
-        collected["blocks"] = {"short_pass": _blocks(32, baseline=20.0, candidate=100.0)}
+        reused_entry = _valid_reused_entry(
+            collected["blocks"]["short_pass"], policy, "short_pass", "short_pass/p50_delta"
+        )
+        reused_entry["original_revision"] = "1" * 40
+        collected["cells"]["short_pass"]["p50_delta"] = reused_entry
     elif fault == "absent_hook":
         del collected["hook_runs"]["execute.after"]
     elif fault == "missing_mixed_order":

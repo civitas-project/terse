@@ -2243,11 +2243,18 @@ def _qualify(
         if improved == 0:
             transport.append("no warm p50 latency improvement")
     else:
+        performance_problems = set(performance.get("problems") or ())
         for cell, decision in sorted(performance.get("cells", {}).items()):
             if decision.get("status") == "FAIL":
                 performance_failures.append(
                     f"performance {cell}: {decision.get('reason', 'failed')}"
                 )
+            elif (
+                decision.get("status") == "UNPROVEN"
+                and decision.get("reused") is True
+                and f"{cell}: {decision.get('reason')}" in performance_problems
+            ):
+                insufficient.append(f"{cell}: {decision.get('reason')}")
         # UNPROVEN cells are reported in the typed performance section: they
         # block promotion but do not erase a separately qualified configuration.
 
@@ -2664,6 +2671,8 @@ def _resolve_reused_cell(
     raw: list[dict[str, Any]],
     policy: dict[str, Any],
     evidence: dict[str, Any],
+    *,
+    expected_reuse_sha256: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Verify and recompute a tentatively reused cell, returning (cell_result, problems)."""
     metric = _split_cell(cell)[1]
@@ -2687,7 +2696,15 @@ def _resolve_reused_cell(
             },
             [f"{workload}: {problem}" for problem in source_problems],
         )
-    reuse_error = _verify_reused_cell(cell, workload, entry, source_raw, policy, evidence)
+    reuse_error = _verify_reused_cell(
+        cell,
+        workload,
+        entry,
+        source_raw,
+        policy,
+        evidence,
+        expected_reuse_sha256=expected_reuse_sha256,
+    )
     if reuse_error is not None:
         return (
             {
@@ -2716,6 +2733,8 @@ def _verify_reused_cell(
     raw: list[dict[str, Any]],
     policy: dict[str, Any],
     evidence: dict[str, Any],
+    *,
+    expected_reuse_sha256: str | None = None,
 ) -> str | None:
     """Return None when reused cell has positive independent verification, else reason."""
     expected = _declared_dependencies(entry.get("dependencies"), policy["invalidation_keys"])
@@ -2724,6 +2743,8 @@ def _verify_reused_cell(
     )
     if expected is None or current is None or expected != current:
         return "reused evidence does not match current dependencies"
+    if not _nonempty(expected_reuse_sha256):
+        return "reused evidence has no independent expected source digest"
     if not _nonempty(entry.get("original_revision")):
         return "reused evidence has no original revision"
     if not _nonempty(entry.get("source_evidence_sha256")):
@@ -2734,6 +2755,9 @@ def _verify_reused_cell(
     raw_digest = hashlib.sha256(_serialize_report(raw).encode()).hexdigest()
     if manifest.get("raw_blocks_sha256") != raw_digest:
         return "reused evidence raw artifact digest mismatch"
+    actual_source_sha256 = entry.get("actual_source_evidence_sha256")
+    if _nonempty(actual_source_sha256) and actual_source_sha256 != expected_reuse_sha256:
+        return "reused evidence independent source digest mismatch"
     if manifest.get("source_evidence_sha256") != entry.get("source_evidence_sha256"):
         return "reused evidence source digest mismatch"
     if manifest.get("original_revision") != entry.get("original_revision"):
@@ -2759,7 +2783,10 @@ def _verify_reused_cell(
 
 
 def _sequential_performance(
-    evidence: dict[str, Any], policy: dict[str, Any] | None
+    evidence: dict[str, Any],
+    policy: dict[str, Any] | None,
+    *,
+    expected_reuse_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Recompute every performance cell from raw blocks and the supplied policy."""
     if policy is None:
@@ -2796,7 +2823,13 @@ def _sequential_performance(
 
         for cell, entry in reused_cells.items():
             cell_result, reuse_problems = _resolve_reused_cell(
-                cell, workload, entry, raw, policy, evidence
+                cell,
+                workload,
+                entry,
+                raw,
+                policy,
+                evidence,
+                expected_reuse_sha256=expected_reuse_sha256,
             )
             problems.extend(reuse_problems)
             cells[cell] = cell_result
@@ -3567,6 +3600,11 @@ def _collect_sequential(
     used_wall = float(budget["used"]["wall_seconds"])
     remaining_wall = max(0.0, max_wall - used_wall)
     budget["deadline"] = time.monotonic() + remaining_wall
+    previous_sha256 = (
+        hashlib.sha256(_serialize_report(previous).encode()).hexdigest()
+        if isinstance(previous, dict)
+        else None
+    )
 
     for workload in REQUIRED_WORKLOADS:
         supported = [cell for cell in policy["supported_cells"] if _split_cell(cell)[0] == workload]
@@ -3592,6 +3630,7 @@ def _collect_sequential(
                 "dependencies": entry.get("dependencies"),
                 "original_revision": entry.get("original_revision"),
                 "source_evidence_sha256": entry.get("source_evidence_sha256"),
+                "actual_source_evidence_sha256": previous_sha256,
                 "source_blocks": list(prev_blocks),
                 "source_manifest": entry.get("source_manifest"),
             }
