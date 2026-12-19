@@ -135,6 +135,10 @@ CREATE TABLE IF NOT EXISTS pending_blob_deletions (
     digest TEXT PRIMARY KEY,
     queued_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS blob_ownership (
+    digest TEXT PRIMARY KEY,
+    created_at REAL NOT NULL
+);
 """
 
 
@@ -945,7 +949,7 @@ class WorkspaceStore:
             return None
         return str(row["ref_id"]), str(row["relpath"]), float(row["expires_at"])
 
-    def _ensure_blob_bytes(self, digest: str, data: bytes) -> None:
+    def _ensure_blob_bytes(self, digest: str, data: bytes) -> bool:
         """Make the blob file exist with exactly `data`, verifying reuse.
 
         A pre-existing content-addressed file is reused only after its digest
@@ -972,7 +976,7 @@ class WorkspaceStore:
                     existing = handle.read()
                 if hashlib.sha256(existing).hexdigest() == digest:
                     os.fsync(sub_fd)  # entry durable before the association commits
-                    return
+                    return False
                 # Corrupt existing bytes: replace them with the verified data.
             for _attempt in range(8):
                 candidate = f".tmp-{secrets.token_hex(8)}"
@@ -1008,10 +1012,18 @@ class WorkspaceStore:
             os.replace(tmp_name, digest, src_dir_fd=sub_fd, dst_dir_fd=sub_fd)
             tmp_name = None
             os.fsync(sub_fd)
+            return True
         except BaseException:
             if tmp_name is not None:
-                with suppress(OSError):
-                    os.unlink(tmp_name, dir_fd=sub_fd)
+                expected_id = self._owned_temps.get((digest[:2], tmp_name))
+                if expected_id is not None:
+                    with suppress(OSError):
+                        fst = os.stat(tmp_name, dir_fd=sub_fd, follow_symlinks=False)
+                        if (
+                            stat_module.S_ISREG(fst.st_mode)
+                            and (fst.st_dev, fst.st_ino) == expected_id
+                        ):
+                            os.unlink(tmp_name, dir_fd=sub_fd)
             raise
         finally:
             if created_tmp is not None:
@@ -1029,7 +1041,12 @@ class WorkspaceStore:
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                self._ensure_blob_bytes(digest, data)
+                created_by_terse = self._ensure_blob_bytes(digest, data)
+                if created_by_terse:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO blob_ownership(digest, created_at) VALUES(?,?)",
+                        (digest, time.time()),
+                    )
                 # The legacy per-digest row keeps the maximum expiry for
                 # reporting only; authoritative ownership is the association
                 # row below, renewed solely for THIS (digest, ref_id) (B05).
@@ -1245,7 +1262,10 @@ class WorkspaceStore:
                         pending_row = conn.execute(
                             "SELECT 1 FROM pending_blob_deletions WHERE digest=? LIMIT 1", (name,)
                         ).fetchone()
-                        if pending_row is None:
+                        owned_row = conn.execute(
+                            "SELECT 1 FROM blob_ownership WHERE digest=? LIMIT 1", (name,)
+                        ).fetchone()
+                        if pending_row is None and owned_row is None:
                             continue
                         # Shared layout: a sibling database may own the
                         # same bytes. Never queue an unproven shard.
@@ -1291,6 +1311,11 @@ class WorkspaceStore:
                 queued_at = time.time()
                 for row in rows:
                     digest = str(row["digest"])
+                    owned_by_terse = conn.execute(
+                        "SELECT 1 FROM blob_ownership WHERE digest=? LIMIT 1", (digest,)
+                    ).fetchone()
+                    if owned_by_terse is None:
+                        continue
                     # A shared shard another database can still own is never
                     # queued for deletion; ambiguity keeps it too.
                     if self._blob_shared_state(digest) != "free":

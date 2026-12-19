@@ -2624,6 +2624,10 @@ def _sequential_performance(
                 }
                 continue
             if entry.get("unreachable") is True:
+                if metric != "p95_ratio":
+                    problems.append(f"{cell}: metric cannot be marked unreachable")
+                    cells[cell] = {"status": "UNPROVEN", "reason": "invalid unreachable metric"}
+                    continue
                 if (
                     entry.get("status") != "UNPROVEN"
                     or entry.get("looks") != []
@@ -2673,6 +2677,9 @@ def _sequential_performance(
         missing_looks = sorted(expected_looks - actual_looks)
         if missing_looks:
             problems.append(f"alpha ledger missing {len(missing_looks)} expected look(s)")
+        extra_looks = sorted(actual_looks - expected_looks)
+        if extra_looks:
+            problems.append(f"alpha ledger has {len(extra_looks)} unexpected extra look(s)")
     problems.extend(_budget_problems(evidence, policy, raw_blocks))
     sustained_raw = evidence.get("sustained_run")
     sustained_missing = not isinstance(sustained_raw, dict) or not sustained_raw
@@ -3193,6 +3200,11 @@ def _collect_sequential(
         reuse = list(resume.get("reuse") or [])
         failures = list(resume.get("failures") or [])
         attempts = list(resume.get("attempts") or [])
+        total_resumed_blocks = sum(len(v) for v in blocks.values())
+        if resumed_used["blocks"] != total_resumed_blocks:
+            raise ValueError(
+                f"inconsistent resumed blocks: {resumed_used['blocks']} != {total_resumed_blocks}"
+            )
     max_wall = float(caps["max_wall_seconds"])
     used_wall = float(budget["used"]["wall_seconds"])
     remaining_wall = max(0.0, max_wall - used_wall)
@@ -3332,9 +3344,22 @@ def _collect_sequential(
                     arm_wall = max(0.0, time.monotonic() - arm_start)
                     budget["used"]["wall_seconds"] += arm_wall
                     if run is not None:
-                        budget["used"]["requests"] += len(run.get("records", []))
+                        req_count = len(run.get("records", []))
                         starts = int(run.get("process_starts", arm_starts))
+                        budget["used"]["requests"] += req_count
                         budget["used"]["process_starts"] += starts
+                        if aborted is not None:
+                            attempts.append(
+                                {
+                                    "workload": workload,
+                                    "block": index,
+                                    "arm": transport,
+                                    "status": "verification_failed",
+                                    "requests": req_count,
+                                    "process_starts": starts,
+                                    "wall_s": arm_wall,
+                                }
+                            )
                     else:
                         budget["used"]["requests"] += arm_requests
                         budget["used"]["process_starts"] += arm_starts
