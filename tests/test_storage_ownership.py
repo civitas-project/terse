@@ -151,8 +151,25 @@ def test_interrupted_write_temporary_is_removed_only_inside_namespace(tmp_path) 
 
     a.clear_all()
 
-    assert not temporary.exists()
+    assert temporary.exists()
     assert (unrelated / "keep").read_text() == "keep"
+
+
+def test_proven_interrupted_write_temporary_is_removed(tmp_path, monkeypatch) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    a, _b = _stores(tmp_path, ws)
+    shard = a.blobs_dir / "ab"
+    shard.mkdir(parents=True, exist_ok=True)
+    proven = shard / ".tmp-0123456789abcdef"
+    proven.write_bytes(b"partial")
+    st = proven.stat()
+    a._owned_temps[("ab", proven.name)] = (st.st_dev, st.st_ino)
+    a.put_blob(b"data", ref_id="a", relpath="a.py", expires_at=4102444800.0)
+
+    a.clear_all()
+
+    assert not proven.exists()
 
 
 def test_default_store_keeps_its_state_directory_behavior(tmp_path) -> None:

@@ -203,6 +203,7 @@ class WorkspaceStore:
             else:
                 self.db_path = candidate
                 self._custom_db = True
+        self._owned_temps: dict[tuple[str, str], tuple[int, int]] = {}
         self._db_identity = self.db_path.resolve()
         if self._custom_db:
             # A custom database never owns its parent directory. Each database
@@ -982,6 +983,8 @@ class WorkspaceStore:
                         dir_fd=sub_fd,
                     )
                     tmp_name = candidate
+                    st_tmp = os.fstat(fd)
+                    self._owned_temps[(digest[:2], tmp_name)] = (st_tmp.st_dev, st_tmp.st_ino)
                     break
                 except FileExistsError:
                     continue
@@ -1001,6 +1004,7 @@ class WorkspaceStore:
             if hashlib.sha256(written).hexdigest() != digest:
                 raise CorruptStoreError("blob digest verification failed during write")
             os.replace(tmp_name, digest, src_dir_fd=sub_fd, dst_dir_fd=sub_fd)
+            self._owned_temps.pop((digest[:2], tmp_name), None)
             tmp_name = None
             os.fsync(sub_fd)
         except BaseException:
@@ -1238,6 +1242,8 @@ class WorkspaceStore:
                             # same bytes. Never queue an unproven shard.
                             if self._blob_shared_state(name) != "free":
                                 continue
+                            if not self._file_matches_digest(sub_fd, name, name):
+                                continue
                             found.append(name)
                 finally:
                     os.close(sub_fd)
@@ -1369,6 +1375,9 @@ class WorkspaceStore:
                     # symlink is left in place, never followed.
                     if st is not None:
                         if not stat_module.S_ISREG(st.st_mode):
+                            conn.rollback()
+                            return "pending"
+                        if not self._file_matches_digest(sub_fd, digest, digest):
                             conn.rollback()
                             return "pending"
                         os.unlink(digest, dir_fd=sub_fd)
@@ -1676,6 +1685,25 @@ class WorkspaceStore:
         with suppress(OSError):
             os.rmdir("blobs", dir_fd=state_fd)
 
+    def _file_matches_digest(self, sub_fd: int, name: str, digest: str) -> bool:
+        """Return True only if `name` in `sub_fd` is a regular file hashing to `digest`."""
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=sub_fd,
+            )
+        except OSError:
+            return False
+        hasher = hashlib.sha256()
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                while chunk := handle.read(65536):
+                    hasher.update(chunk)
+        except OSError:
+            return False
+        return hasher.hexdigest() == digest
+
     def _reclaim_blobs_in_dir(
         self, blobs_fd: int, owned: set[str], claims: set[str] | None
     ) -> None:
@@ -1693,9 +1721,9 @@ class WorkspaceStore:
                 st = os.stat(prefix, dir_fd=blobs_fd, follow_symlinks=False)
             except OSError:
                 continue
+            if stat_module.S_ISLNK(st.st_mode):
+                raise CorruptStoreError(f"symlinked blob shard refused: {prefix}")
             if not stat_module.S_ISDIR(st.st_mode):
-                if stat_module.S_ISLNK(st.st_mode):
-                    raise CorruptStoreError(f"symlinked blob shard refused: {prefix}")
                 continue
             try:
                 sub_fd = os.open(prefix, self._DIR_FLAGS, dir_fd=blobs_fd)
@@ -1703,20 +1731,36 @@ class WorkspaceStore:
                 raise CorruptStoreError(f"symlinked blob shard refused: {prefix}") from exc
             try:
                 for name in sorted(os.listdir(sub_fd)):
-                    is_temp = name.startswith(".tmp-")
+                    if name.startswith(".tmp-"):
+                        expected_id = self._owned_temps.get((prefix, name))
+                        if expected_id is None:
+                            continue
+                        try:
+                            fst = os.stat(name, dir_fd=sub_fd, follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if not stat_module.S_ISREG(fst.st_mode):
+                            continue
+                        if (fst.st_dev, fst.st_ino) != expected_id:
+                            continue
+                        os.unlink(name, dir_fd=sub_fd)
+                        self._owned_temps.pop((prefix, name), None)
+                        continue
                     is_owned_blob = (
                         len(name) == 64
                         and name.startswith(prefix)
                         and name in owned
                         and name not in claims
                     )
-                    if not is_temp and not is_owned_blob:
+                    if not is_owned_blob:
                         continue
                     try:
                         fst = os.stat(name, dir_fd=sub_fd, follow_symlinks=False)
                     except OSError:
                         continue
                     if not stat_module.S_ISREG(fst.st_mode):
+                        continue
+                    if not self._file_matches_digest(sub_fd, name, name):
                         continue
                     os.unlink(name, dir_fd=sub_fd)
             finally:

@@ -2446,21 +2446,25 @@ def _ledger_problems(ledger: Any, policy: dict[str, Any]) -> list[str]:
             continue
         cell = entry.get("cell")
         look = entry.get("look")
+        delta = entry.get("delta")
+        if not isinstance(cell, str) or cell not in policy["error_allocation"]:
+            problems.append(f"alpha ledger names unsupported cell {cell!r}")
+            continue
+        if isinstance(look, bool) or not isinstance(look, int) or look <= 0:
+            problems.append(f"alpha ledger has invalid look {look!r} for {cell}")
+            continue
+        if not _finite_number(delta):
+            problems.append(f"alpha ledger has invalid delta {delta!r} for {cell} look {look}")
+            continue
         if (cell, look) in seen:
             problems.append(f"alpha ledger repeats {cell} look {look}")
+            continue
         seen.add((cell, look))
-        share = policy["error_allocation"].get(cell)
-        if share is None:
-            problems.append(f"alpha ledger names unsupported cell {cell}")
-        else:
-            expected = share * _spend_fraction(look)
-            if entry.get("delta") != expected:
-                problems.append(
-                    f"alpha ledger delta for {cell} look {look} is not the policy spend"
-                )
-        delta = entry.get("delta")
-        if _finite_number(delta):
-            total += float(delta)
+        share = policy["error_allocation"][cell]
+        expected = share * _spend_fraction(look)
+        if float(delta) != expected:
+            problems.append(f"alpha ledger delta for {cell} look {look} is not the policy spend")
+        total += float(delta)
     if total > policy["family_alpha"] + 1e-12:
         problems.append(
             f"alpha ledger spends {total!r}, above family_alpha {policy['family_alpha']!r}"
@@ -2479,25 +2483,45 @@ def _budget_problems(
     used = budget.get("used")
     if not isinstance(used, dict):
         return ["budget used section missing"]
-    for key in ("max_requests", "max_process_starts", "max_wall_seconds"):
-        value = used.get(key)
-        if not _count(value) and not _finite_number(value):
-            problems.append(f"budget used {key} is malformed")
-        elif value > caps[key]:
-            problems.append(f"budget used {key} {value!r} exceeds cap {caps[key]}")
+    allowed_used_keys = {"blocks", "requests", "process_starts", "wall_seconds"}
+    extra_keys = sorted(set(used) - allowed_used_keys)
+    if extra_keys:
+        problems.append(f"budget used has unsupported keys: {', '.join(extra_keys)}")
+    for used_key, cap_key in (
+        ("requests", "max_requests"),
+        ("process_starts", "max_process_starts"),
+    ):
+        value = used.get(used_key)
+        if not _count(value):
+            problems.append(f"budget used {used_key} is malformed")
+        elif value > caps[cap_key]:
+            problems.append(f"budget used {used_key} {value!r} exceeds cap {caps[cap_key]}")
+    wall_value = used.get("wall_seconds")
+    if not _finite_number(wall_value) or wall_value < 0:
+        problems.append("budget used wall_seconds is malformed")
+    elif wall_value > caps["max_wall_seconds"]:
+        problems.append(
+            f"budget used wall_seconds {wall_value!r} exceeds cap {caps['max_wall_seconds']}"
+        )
     if not _count(used.get("blocks")):
         problems.append("budget used blocks is malformed")
     requests = 0
     starts = 0
     wall = 0.0
+    total_blocks = 0
     for workload, raw in blocks.items():
         if isinstance(raw, list) and len(raw) > caps["max_blocks_per_cell"]:
             problems.append(f"{workload}: more blocks than the per-cell cap")
         for block in raw if isinstance(raw, list) else []:
+            total_blocks += 1
             for arm in (block.get("arms") or {}).values():
                 requests += arm.get("requests", 0) + arm.get("warmup_requests", 0)
                 starts += arm.get("process_starts", 0)
                 wall += arm.get("wall_s", 0.0)
+    if used.get("blocks") != total_blocks:
+        problems.append(
+            f"budget blocks {used.get('blocks')!r} do not match raw blocks {total_blocks}"
+        )
     if used.get("requests") != requests:
         problems.append(
             f"budget requests {used.get('requests')!r} do not match raw blocks {requests}"
@@ -2549,6 +2573,10 @@ def _sequential_performance(
                 problems.append(f"{cell}: recorded decision missing")
                 cells[cell] = {"status": "UNPROVEN", "reason": "no recorded decision"}
                 continue
+            if block_problems:
+                problems.extend(f"{workload}: {problem}" for problem in block_problems)
+                cells[cell] = {"status": "UNPROVEN", "reason": "malformed raw blocks"}
+                continue
             if entry.get("reused") is True:
                 expected = _declared_dependencies(
                     entry.get("dependencies"), policy["invalidation_keys"]
@@ -2562,15 +2590,12 @@ def _sequential_performance(
                     problems.append(f"{cell}: reused evidence has no original revision")
                 if not _nonempty(entry.get("source_evidence_sha256")):
                     problems.append(f"{cell}: reused evidence has no source digest")
+                problems.append(f"{cell}: reused evidence source could not be verified")
                 cells[cell] = {
-                    "status": entry.get("status"),
-                    "reason": entry.get("reason", ""),
+                    "status": "UNPROVEN",
+                    "reason": "reused evidence source could not be verified",
                     "reused": True,
                 }
-                continue
-            if block_problems:
-                problems.extend(f"{workload}: {problem}" for problem in block_problems)
-                cells[cell] = {"status": "UNPROVEN", "reason": "malformed raw blocks"}
                 continue
             recomputed = _cell_status(
                 metric,
@@ -2598,7 +2623,8 @@ def _sequential_performance(
 
     problems.extend(_ledger_problems(evidence.get("alpha_ledger"), policy))
     problems.extend(_budget_problems(evidence, policy, raw_blocks))
-    sustained_missing = not isinstance(evidence.get("sustained_run"), dict)
+    sustained_raw = evidence.get("sustained_run")
+    sustained_missing = not isinstance(sustained_raw, dict) or not sustained_raw
 
     status = "UNPROVEN"
     if any(cell["status"] == "FAIL" for cell in cells.values()) or problems:
@@ -2751,13 +2777,20 @@ def _load_artifact(path: str | None) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def _policy_file(path: str | None) -> tuple[dict[str, Any] | None, list[str]]:
+def _policy_file(
+    path: str | None, *, authorized_digests: set[str] | None = None
+) -> tuple[dict[str, Any] | None, list[str]]:
     if path is None:
         return None, ["no policy supplied (--policy)"]
     data = _load_artifact(path)
     if data is None:
         return None, [f"policy unavailable or not an object: {path}"]
-    return validate_policy(data)
+    policy, errors = validate_policy(data)
+    if policy is None or errors:
+        return None, errors
+    if authorized_digests is None or policy_digest(policy) not in authorized_digests:
+        return None, ["policy is not authorized by an operator decision"]
+    return policy, []
 
 
 def _decision_id(policy: dict[str, Any]) -> str:
@@ -3094,14 +3127,22 @@ def _collect_sequential(
         resumed_used = resume["budget"]["used"]
         for key in ("blocks", "requests", "process_starts", "wall_seconds"):
             val = resumed_used.get(key)
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
+            is_invalid = (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val < 0
+            )
+            if is_invalid:
                 raise ValueError(f"invalid resumed budget counter {key}: {val!r}")
         budget["used"] = dict(resumed_used)
         blocks = {name: list(raw) for name, raw in (resume.get("blocks") or {}).items()}
         cells = {name: dict(entries) for name, entries in (resume.get("cells") or {}).items()}
         reuse = list(resume.get("reuse") or [])
         failures = list(resume.get("failures") or [])
-    remaining_wall = max(0.0, float(caps["max_wall_seconds"]) - float(budget["used"]["wall_seconds"]))
+    max_wall = float(caps["max_wall_seconds"])
+    used_wall = float(budget["used"]["wall_seconds"])
+    remaining_wall = max(0.0, max_wall - used_wall)
     budget["deadline"] = time.monotonic() + remaining_wall
 
     for workload in REQUIRED_WORKLOADS:
@@ -3238,7 +3279,8 @@ def _collect_sequential(
                     budget["used"]["wall_seconds"] += max(0.0, time.monotonic() - arm_start)
                     if run is not None:
                         budget["used"]["requests"] += len(run.get("records", []))
-                        budget["used"]["process_starts"] += int(run.get("process_starts", arm_starts))
+                        starts = int(run.get("process_starts", arm_starts))
+                        budget["used"]["process_starts"] += starts
                     else:
                         budget["used"]["requests"] += arm_requests
                         budget["used"]["process_starts"] += arm_starts
@@ -3252,9 +3294,6 @@ def _collect_sequential(
                     "process_starts": run["process_starts"],
                     "wall_s": run["wall_s"],
                 }
-                budget["used"]["requests"] += len(run["records"])
-                budget["used"]["process_starts"] += run["process_starts"]
-                budget["used"]["wall_seconds"] += run["wall_s"]
             if aborted is not None:
                 failures.append(f"{workload}/{aborted}")
                 stop[workload] = "integrity failure retained; no retry"
