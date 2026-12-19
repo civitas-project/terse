@@ -2045,6 +2045,7 @@ def qualification(
     quick: bool = False,
     expected_digest: str | None = None,
     policy: dict[str, Any] | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Fresh qualification against the trusted context of this checkout.
 
@@ -2055,11 +2056,23 @@ def qualification(
     evidence is supplied independently of the report. Exact historical replay
     goes through `replay_qualification` or a registered immutable fixture.
     """
+    expected_reuse_sha256 = kwargs.pop("expected_reuse_sha256", None)
+    actual_reuse_sha256 = kwargs.pop("actual_reuse_sha256", None)
+    if kwargs:
+        unexpected = ", ".join(sorted(kwargs))
+        raise TypeError(f"qualification() got unexpected keyword arguments: {unexpected}")
     if (
         report.get("kind") == "worker-paired-evidence"
         and report.get("schema_version") == EVIDENCE_SCHEMA_VERSION
     ):
-        return _qualify_v3(report, policy=policy, context=_trusted_versions(), quick=quick)
+        return _qualify_v3(
+            report,
+            policy=policy,
+            context=_trusted_versions(),
+            quick=quick,
+            expected_reuse_sha256=expected_reuse_sha256,
+            actual_reuse_sha256=actual_reuse_sha256,
+        )
     # Exact replay of a registered immutable fixture trusts no report field:
     # the whole-report identity already proved it.
     context = None if _historical_fixture(report) is not None else _trusted_versions()
@@ -2673,6 +2686,7 @@ def _resolve_reused_cell(
     evidence: dict[str, Any],
     *,
     expected_reuse_sha256: str | None = None,
+    actual_reuse_sha256: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Verify and recompute a tentatively reused cell, returning (cell_result, problems)."""
     metric = _split_cell(cell)[1]
@@ -2704,6 +2718,7 @@ def _resolve_reused_cell(
         policy,
         evidence,
         expected_reuse_sha256=expected_reuse_sha256,
+        actual_reuse_sha256=actual_reuse_sha256,
     )
     if reuse_error is not None:
         return (
@@ -2735,6 +2750,7 @@ def _verify_reused_cell(
     evidence: dict[str, Any],
     *,
     expected_reuse_sha256: str | None = None,
+    actual_reuse_sha256: str | None = None,
 ) -> str | None:
     """Return None when reused cell has positive independent verification, else reason."""
     expected = _declared_dependencies(entry.get("dependencies"), policy["invalidation_keys"])
@@ -2755,8 +2771,7 @@ def _verify_reused_cell(
     raw_digest = hashlib.sha256(_serialize_report(raw).encode()).hexdigest()
     if manifest.get("raw_blocks_sha256") != raw_digest:
         return "reused evidence raw artifact digest mismatch"
-    actual_source_sha256 = entry.get("actual_source_evidence_sha256")
-    if _nonempty(actual_source_sha256) and actual_source_sha256 != expected_reuse_sha256:
+    if not _nonempty(actual_reuse_sha256) or actual_reuse_sha256 != expected_reuse_sha256:
         return "reused evidence independent source digest mismatch"
     if manifest.get("source_evidence_sha256") != entry.get("source_evidence_sha256"):
         return "reused evidence source digest mismatch"
@@ -2787,6 +2802,7 @@ def _sequential_performance(
     policy: dict[str, Any] | None,
     *,
     expected_reuse_sha256: str | None = None,
+    actual_reuse_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Recompute every performance cell from raw blocks and the supplied policy."""
     if policy is None:
@@ -2830,6 +2846,7 @@ def _sequential_performance(
                 policy,
                 evidence,
                 expected_reuse_sha256=expected_reuse_sha256,
+                actual_reuse_sha256=actual_reuse_sha256,
             )
             problems.extend(reuse_problems)
             cells[cell] = cell_result
@@ -2980,6 +2997,8 @@ def _qualify_v3(
     policy: dict[str, Any] | None,
     context: dict[str, Any] | None,
     quick: bool,
+    expected_reuse_sha256: str | None = None,
+    actual_reuse_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Qualify versioned sequential evidence; legacy reports never reach here."""
     view = {
@@ -2996,7 +3015,12 @@ def _qualify_v3(
         "hook_runs": evidence.get("hook_runs"),
         "sustained_run": evidence.get("sustained_run"),
     }
-    performance = _sequential_performance(evidence, policy)
+    performance = _sequential_performance(
+        evidence,
+        policy,
+        expected_reuse_sha256=expected_reuse_sha256,
+        actual_reuse_sha256=actual_reuse_sha256,
+    )
     result = _qualify(
         view,
         quick=quick,
@@ -4177,6 +4201,10 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
+        reuse_from = _load_artifact(args.reuse_from)
+        observed_reuse_sha256 = (
+            _canonical_report_hash(reuse_from) if isinstance(reuse_from, dict) else None
+        )
         try:
             collected = _collect_sequential(
                 work,
@@ -4186,7 +4214,7 @@ def main(argv: list[str] | None = None) -> int:
                 wrapper_log,
                 cache,
                 policy,
-                _load_artifact(args.reuse_from),
+                reuse_from,
                 resume,
             )
         except ValueError as error:
@@ -4205,7 +4233,15 @@ def main(argv: list[str] | None = None) -> int:
         "input_bytes": {name: len(text.encode()) for name, text in data.items()},
         **collected,
     }
-    evidence["qualification"] = qualification(evidence, policy=policy)
+    expected_reuse_sha256 = (
+        decision.get("expected_reuse_sha256") if isinstance(decision, dict) else None
+    )
+    evidence["qualification"] = qualification(
+        evidence,
+        policy=policy,
+        expected_reuse_sha256=expected_reuse_sha256,
+        actual_reuse_sha256=observed_reuse_sha256,
+    )
     print(_serialize_report(evidence) if args.json else _text_summary(evidence))
     return verdict_exit_code(evidence["qualification"], quick=False)
 

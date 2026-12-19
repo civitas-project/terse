@@ -1051,7 +1051,12 @@ def test_positive_reuse_with_valid_source_manifest_recomputes_without_measuremen
     evidence = _evidence([], policy)
     evidence["blocks"] = {}
     evidence["cells"] = collected["cells"]
-    result = BENCH._sequential_performance(evidence, policy, expected_reuse_sha256=trusted_sha256)
+    result = BENCH._sequential_performance(
+        evidence,
+        policy,
+        expected_reuse_sha256=trusted_sha256,
+        actual_reuse_sha256=trusted_sha256,
+    )
     assert not any("short_pass/p50_delta" in p for p in result["problems"])
     assert result["cells"]["short_pass/p50_delta"]["reused"] is True
     assert result["cells"]["short_pass/p50_delta"]["status"] == "PASS"
@@ -1092,25 +1097,32 @@ def test_mutated_source_without_updated_manifest_is_rejected(
     evidence = _evidence([], policy)
     evidence["blocks"] = {}
     evidence["cells"] = collected["cells"]
-    result = BENCH._sequential_performance(evidence, policy, expected_reuse_sha256=trusted_sha256)
+    reloaded_sha256 = BENCH._canonical_report_hash(reloaded_original)
+    result = BENCH._sequential_performance(
+        evidence,
+        policy,
+        expected_reuse_sha256=trusted_sha256,
+        actual_reuse_sha256=reloaded_sha256,
+    )
     assert result["cells"]["short_pass/p50_delta"]["status"] == "UNPROVEN"
     assert any("raw artifact digest mismatch" in p for p in result["problems"])
 
 
-def _write_qualify_auth(tmp_path: Path, policy: dict[str, Any]) -> Path:
+def _write_qualify_auth(
+    tmp_path: Path, policy: dict[str, Any], expected_reuse_sha256: str | None = None
+) -> Path:
     head = BENCH._git_output("rev-parse", "HEAD").decode("utf-8").strip()
+    payload: dict[str, Any] = {
+        "owner": policy["decision_owner"],
+        "scope": "qualify",
+        "candidate_revision": head,
+        "allowed_policy_sha256": BENCH.policy_digest(policy),
+        "caps": policy["cost_caps"],
+    }
+    if expected_reuse_sha256 is not None:
+        payload["expected_reuse_sha256"] = expected_reuse_sha256
     auth_path = tmp_path / "auth.json"
-    auth_path.write_text(
-        json.dumps(
-            {
-                "owner": policy["decision_owner"],
-                "scope": "qualify",
-                "candidate_revision": head,
-                "allowed_policy_sha256": BENCH.policy_digest(policy),
-                "caps": policy["cost_caps"],
-            }
-        )
-    )
+    auth_path.write_text(json.dumps(payload))
     return auth_path
 
 
@@ -1277,7 +1289,7 @@ def test_cli_qualify_positive_control_returns_zero(
         (
             "ineligible_reuse",
             "insufficient evidence",
-            ("short_pass/p50_delta: reused evidence has no independent expected source digest",),
+            ("short_pass/p50_delta: reused evidence revision mismatch",),
         ),
         (
             "absent_hook",
@@ -1315,14 +1327,22 @@ def test_cli_qualify_negative_controls_return_nonzero(
     policy = _policy()
     policy_path = tmp_path / "policy.json"
     policy_path.write_text(json.dumps(policy))
-    auth_path = _write_qualify_auth(tmp_path, policy)
     collected = _complete_collected(policy)
+    expected_reuse_sha256: str | None = None
+    reuse_path: Path | None = None
     if fault == "recovery_failed":
         collected["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
     elif fault == "ineligible_reuse":
+        original = _evidence(collected["blocks"]["short_pass"], policy)
         reused_entry = _valid_reused_entry(
             collected["blocks"]["short_pass"], policy, "short_pass", "short_pass/p50_delta"
         )
+        original["cells"]["short_pass"]["p50_delta"] = dict(reused_entry)
+        expected_reuse_sha256 = BENCH.hashlib.sha256(
+            BENCH._serialize_report(original).encode()
+        ).hexdigest()
+        reuse_path = tmp_path / "reuse.json"
+        reuse_path.write_text(BENCH._serialize_report(original))
         reused_entry["original_revision"] = "1" * 40
         collected["cells"]["short_pass"]["p50_delta"] = reused_entry
     elif fault == "absent_hook":
@@ -1334,6 +1354,7 @@ def test_cli_qualify_negative_controls_return_nonzero(
     elif fault == "recovery_and_absent_hook":
         collected["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
         del collected["hook_runs"]["execute.after"]
+    auth_path = _write_qualify_auth(tmp_path, policy, expected_reuse_sha256=expected_reuse_sha256)
     monkeypatch.setattr(
         BENCH.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None
     )
@@ -1356,17 +1377,18 @@ def test_cli_qualify_negative_controls_return_nonzero(
     monkeypatch.setattr(BENCH, "_trusted_versions", lambda: versions)
     monkeypatch.setattr(BENCH, "_environment_control_problems", lambda _p: [])
     monkeypatch.setattr(BENCH, "_collect_sequential", lambda *_a, **_kw: collected)
-    rc = BENCH.main(
-        [
-            "--mode",
-            "qualify",
-            "--policy",
-            str(policy_path),
-            "--authorization",
-            str(auth_path),
-            "--json",
-        ]
-    )
+    args = [
+        "--mode",
+        "qualify",
+        "--policy",
+        str(policy_path),
+        "--authorization",
+        str(auth_path),
+        "--json",
+    ]
+    if reuse_path is not None:
+        args.extend(["--reuse-from", str(reuse_path)])
+    rc = BENCH.main(args)
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     combined = out["qualification"]["configurations"]["combined"]
