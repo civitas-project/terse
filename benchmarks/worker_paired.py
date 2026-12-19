@@ -2682,7 +2682,12 @@ def _sequential_performance(
             problems.append(f"alpha ledger has {len(extra_looks)} unexpected extra look(s)")
     problems.extend(_budget_problems(evidence, policy, raw_blocks))
     sustained_raw = evidence.get("sustained_run")
-    sustained_missing = not isinstance(sustained_raw, dict) or not sustained_raw
+    sustained_missing = (
+        not isinstance(sustained_raw, dict)
+        or not sustained_raw
+        or not _count(sustained_raw.get("requests"))
+        or sustained_raw.get("requests", 0) < MIN_SUSTAINED_REQUESTS
+    )
 
     status = "UNPROVEN"
     if any(cell["status"] == "FAIL" for cell in cells.values()) or problems:
