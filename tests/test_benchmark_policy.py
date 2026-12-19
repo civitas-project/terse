@@ -1327,37 +1327,6 @@ def test_cli_qualify_negative_controls_return_nonzero(
     policy = _policy()
     policy_path = tmp_path / "policy.json"
     policy_path.write_text(json.dumps(policy))
-    collected = _complete_collected(policy)
-    expected_reuse_sha256: str | None = None
-    reuse_path: Path | None = None
-    if fault == "recovery_failed":
-        collected["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
-    elif fault == "ineligible_reuse":
-        original = _evidence(collected["blocks"]["short_pass"], policy)
-        reused_entry = _valid_reused_entry(
-            collected["blocks"]["short_pass"], policy, "short_pass", "short_pass/p50_delta"
-        )
-        original["cells"]["short_pass"]["p50_delta"] = dict(reused_entry)
-        expected_reuse_sha256 = BENCH.hashlib.sha256(
-            BENCH._serialize_report(original).encode()
-        ).hexdigest()
-        reuse_path = tmp_path / "reuse.json"
-        reuse_path.write_text(BENCH._serialize_report(original))
-        reused_entry["original_revision"] = "1" * 40
-        collected["cells"]["short_pass"]["p50_delta"] = reused_entry
-    elif fault == "absent_hook":
-        del collected["hook_runs"]["execute.after"]
-    elif fault == "missing_mixed_order":
-        del collected["mixed_burst"]["worker:big-first"]
-    elif fault == "zero_sustained_requests":
-        collected["sustained_run"]["requests"] = 0
-    elif fault == "recovery_and_absent_hook":
-        collected["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
-        del collected["hook_runs"]["execute.after"]
-    auth_path = _write_qualify_auth(tmp_path, policy, expected_reuse_sha256=expected_reuse_sha256)
-    monkeypatch.setattr(
-        BENCH.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None
-    )
     head = BENCH._git_output("rev-parse", "HEAD").decode("utf-8").strip()
     versions = {
         k: head if k == "terse_head" else "test"
@@ -1375,6 +1344,36 @@ def test_cli_qualify_negative_controls_return_nonzero(
     }
     monkeypatch.setattr(BENCH, "_versions", lambda: versions)
     monkeypatch.setattr(BENCH, "_trusted_versions", lambda: versions)
+    collected = _complete_collected(policy)
+    expected_reuse_sha256: str | None = None
+    reuse_path: Path | None = None
+    if fault == "recovery_failed":
+        collected["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
+    elif fault == "ineligible_reuse":
+        original = _evidence(collected["blocks"]["short_pass"], policy)
+        reused_entry = _valid_reused_entry(
+            collected["blocks"]["short_pass"], policy, "short_pass", "short_pass/p50_delta"
+        )
+        original["cells"]["short_pass"]["p50_delta"] = dict(reused_entry)
+        expected_reuse_sha256 = BENCH.hashlib.sha256(
+            BENCH._serialize_report(original).encode()
+        ).hexdigest()
+        reuse_path = tmp_path / "reuse.json"
+        reuse_path.write_text(BENCH._serialize_report(original))
+        collected["cells"]["short_pass"]["p50_delta"] = reused_entry
+    elif fault == "absent_hook":
+        del collected["hook_runs"]["execute.after"]
+    elif fault == "missing_mixed_order":
+        del collected["mixed_burst"]["worker:big-first"]
+    elif fault == "zero_sustained_requests":
+        collected["sustained_run"]["requests"] = 0
+    elif fault == "recovery_and_absent_hook":
+        collected["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
+        del collected["hook_runs"]["execute.after"]
+    auth_path = _write_qualify_auth(tmp_path, policy, expected_reuse_sha256=expected_reuse_sha256)
+    monkeypatch.setattr(
+        BENCH.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None
+    )
     monkeypatch.setattr(BENCH, "_environment_control_problems", lambda _p: [])
     monkeypatch.setattr(BENCH, "_collect_sequential", lambda *_a, **_kw: collected)
     args = [
@@ -1388,6 +1387,11 @@ def test_cli_qualify_negative_controls_return_nonzero(
     ]
     if reuse_path is not None:
         args.extend(["--reuse-from", str(reuse_path)])
+        valid_rc = BENCH.main(args)
+        assert valid_rc == 0
+        valid = json.loads(capsys.readouterr().out)
+        assert valid["qualification"]["configurations"]["combined"]["status"] == "qualified"
+        collected["cells"]["short_pass"]["p50_delta"]["original_revision"] = "1" * 40
     rc = BENCH.main(args)
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
