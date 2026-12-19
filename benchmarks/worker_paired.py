@@ -16,15 +16,22 @@ Measured directly on the Python pipes with the same payloads: exact wire
 bytes for both transports (stdin + stdout). These are kept separate from the
 bridge timings on purpose.
 
+Performance is sequential and evidence-driven: a policy declares the error
+and cost budgets, and a cell stops when its interval resolves it or the
+budget is exhausted. There is no universal pair count.
+
 Usage:
-    uv run python benchmarks/worker_paired.py [--quick] [--json]
+    uv run python benchmarks/worker_paired.py [--mode plan|smoke|qualify] [--json]
+    uv run python benchmarks/worker_paired.py --pairs N --json   # diagnostic only
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import functools
 import hashlib
+import inspect
 import itertools
 import json
 import math
@@ -257,6 +264,125 @@ def _trusted_versions() -> dict[str, Any] | None:
     }
 
 
+_ENVIRONMENT_KEYS = ("LC_ALL", "LANG", "TZ")
+
+
+@functools.cache
+def _file_group_digest(*paths: str) -> str | None:
+    """Content digest of every tracked and untracked file under the paths."""
+    tracked = _git_output("ls-files", "-z", "--", *paths)
+    untracked = _git_output("ls-files", "-z", "--others", "--exclude-standard", "--", *paths)
+    if tracked is None or untracked is None:
+        return None
+    digest = hashlib.sha256()
+    for raw in sorted(set(filter(None, (tracked + untracked).split(b"\0")))):
+        relative = os.fsdecode(raw)
+        path = REPO / relative
+        digest.update(relative.encode())
+        digest.update(b"\0")
+        if path.is_symlink():
+            digest.update(b"symlink\0")
+            digest.update(os.fsencode(os.readlink(path)))
+        elif path.is_file():
+            digest.update(path.read_bytes())
+        else:
+            digest.update(b"missing\0")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+@functools.cache
+def _fixture_digest() -> str:
+    """The workload generator and its seed are part of the evidence identity."""
+    digest = hashlib.sha256()
+    digest.update(inspect.getsource(workloads).encode())
+    digest.update(str(SEED).encode())
+    return digest.hexdigest()
+
+
+@functools.cache
+def _environment_digest() -> str:
+    observed = {
+        key: value
+        for key, value in sorted(os.environ.items())
+        if key.startswith("TERSE_") or key in _ENVIRONMENT_KEYS
+    }
+    return hashlib.sha256(json.dumps(observed, sort_keys=True).encode()).hexdigest()
+
+
+@functools.cache
+def _configuration_digest() -> str:
+    declared = {
+        "transport_default": "oneshot",
+        "adaptive_default": False,
+        "warmup_per_run": 1,
+        "sequential_concurrency": 1,
+        "burst_concurrency": 8,
+        "seed": SEED,
+        "oracle": ORACLE_VERSION,
+        "workloads": list(REQUIRED_WORKLOADS),
+    }
+    return hashlib.sha256(json.dumps(declared, sort_keys=True).encode()).hexdigest()
+
+
+@functools.cache
+def _runtime_digest() -> str:
+    runtime = _runtime_versions()
+    return hashlib.sha256(json.dumps(runtime, sort_keys=True).encode()).hexdigest()
+
+
+def _dependency_identity(policy: dict[str, Any] | None = None) -> dict[str, str]:
+    """Every dependency a performance cell can be invalidated by."""
+    return {
+        "source": _file_group_digest("src") or "unavailable",
+        "tests": _file_group_digest("tests") or "unavailable",
+        "bridge": _file_group_digest("bridges") or "unavailable",
+        "fixtures": _fixture_digest(),
+        "runtime": _runtime_digest(),
+        "environment": _environment_digest(),
+        "workloads": hashlib.sha256(
+            json.dumps(list(REQUIRED_WORKLOADS), sort_keys=True).encode()
+        ).hexdigest(),
+        "oracle": ORACLE_VERSION,
+        "configuration": _configuration_digest(),
+        "policy": policy_digest(policy) if policy is not None else "none",
+    }
+
+
+def _cell_dependencies(workload: str, policy: dict[str, Any] | None) -> dict[str, str]:
+    dependencies = _dependency_identity(policy)
+    dependencies["workloads"] = hashlib.sha256(
+        json.dumps([workload, _fixture_digest()], sort_keys=True).encode()
+    ).hexdigest()
+    return dependencies
+
+
+def _dependency_problems(declared: Any, policy: dict[str, Any] | None) -> list[str]:
+    """A recorded identity must still match the checkout before it is used."""
+    if not isinstance(declared, dict):
+        return ["evidence dependency identity is missing"]
+    current = _dependency_identity(policy)
+    return [
+        f"dependency {key} changed since the evidence was recorded"
+        for key in DEPENDENCY_KEYS
+        if declared.get(key) != current.get(key)
+    ]
+
+
+def _declared_dependencies(
+    dependencies: Any, invalidation_keys: list[str]
+) -> dict[str, str] | None:
+    if not isinstance(dependencies, dict):
+        return None
+    declared: dict[str, str] = {}
+    for key in invalidation_keys:
+        value = dependencies.get(key)
+        if not isinstance(value, str) or not value:
+            return None
+        declared[key] = value
+    return declared
+
+
 def workloads(ws: Path) -> dict[str, str]:
     """Deterministic inputs; no randomness beyond the recorded seed."""
     rng = random.Random(SEED)
@@ -430,6 +556,7 @@ def _run_bridge(
     trial: int = 0,
     probe: bool = False,
     hook: str = "execute.after",
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     input_file = work / "inputs.json"
     input_file.write_text(json.dumps(inputs))
@@ -464,7 +591,15 @@ def _run_bridge(
     sampler = _RssSampler(proc.pid)
     sampler.start()
     started = time.monotonic()
-    stdout, stderr = proc.communicate(timeout=600)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout or 600)
+    except subprocess.TimeoutExpired:
+        # Terminate the owned child tree, retain the partial output and let
+        # the caller stop; there is no automatic retry.
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        sampler.stop()
+        raise
     elapsed = time.monotonic() - started
     peak_kb = sampler.stop()
     if proc.returncode != 0:
@@ -1218,12 +1353,244 @@ REQUIRED_MIXED_SCENARIOS = (
     "worker:big-first",
     "worker:big-last",
 )
-MIN_PAIRS = 30
 MIN_SUSTAINED_REQUESTS = 200
 P95_LIMIT = 1.25
 FALLBACK_ALLOWANCE = 0.05
 MAX_SUSTAINED_STARTS = 2
 MAX_RSS_GROWTH_KB = 30_000
+
+# -- Benchmark policy: sequential, bounded, evidence-driven ------------------
+#
+# There is no universal sample count. A policy declares the decision, the
+# error budget and the cost budget; a cell stops when its interval resolves
+# it or when the budget is exhausted. The spending schedule
+# alpha/(k*(k+1)) is a predeclared, sequentially valid allocation: the sum
+# over all looks k=1..inf is alpha, so optional stopping does not inflate
+# error. Any change to a declared dependency invalidates dependent cells.
+
+EVIDENCE_SCHEMA_VERSION = 3
+POLICY_SCHEMA_VERSION = 1
+PERFORMANCE_METRICS = ("p50_delta", "p95_ratio", "fallback_delta")
+METRIC_QUANTILE = {"p50_delta": 0.50, "p95_ratio": 0.95}
+METRIC_LIMIT = {
+    "p50_delta": 0.0,
+    "p95_ratio": P95_LIMIT,
+    "fallback_delta": FALLBACK_ALLOWANCE,
+}
+SEQUENTIAL_SPENDING = "alpha/(k*(k+1))"
+DEPENDENCY_KEYS = (
+    "source",
+    "tests",
+    "bridge",
+    "fixtures",
+    "runtime",
+    "environment",
+    "workloads",
+    "oracle",
+    "configuration",
+    "policy",
+)
+COST_CAP_KEYS = (
+    "max_blocks_per_cell",
+    "max_requests",
+    "max_process_starts",
+    "max_wall_seconds",
+)
+
+
+def performance_cells() -> list[str]:
+    """Every cell a full release decision must cover."""
+    return [f"{name}/{metric}" for name in REQUIRED_WORKLOADS for metric in PERFORMANCE_METRICS]
+
+
+def _split_cell(cell: str) -> tuple[str, str]:
+    name, _, metric = cell.partition("/")
+    return name, metric
+
+
+def policy_template() -> dict[str, Any]:
+    """Documented policy shape with every required choice left unset.
+
+    Fields starting with ``_`` are documentation and are ignored by the
+    validator. A template is not a policy: ``validate_policy`` rejects it
+    until the decision owner fills in the risk and resource choices.
+    """
+    return {
+        "_instructions": (
+            "Fill every null. error_allocation must name each supported cell "
+            "and sum to at most family_alpha. cost_caps are budgets, not "
+            "statistical parameters."
+        ),
+        "schema_version": POLICY_SCHEMA_VERSION,
+        "policy_id": None,
+        "decision_owner": None,
+        "baseline": None,
+        "candidate": None,
+        "supported_cells": None,
+        "metrics": {
+            metric: {
+                "estimand": None,
+                "limit": METRIC_LIMIT[metric],
+                "strict": metric == "p50_delta",
+            }
+            for metric in PERFORMANCE_METRICS
+        },
+        "family_alpha": None,
+        "error_allocation": None,
+        "method": None,
+        "assumptions": None,
+        "looks": {"schedule": "every-block", "spending": SEQUENTIAL_SPENDING},
+        "environment_controls": {},
+        "cost_caps": {key: None for key in COST_CAP_KEYS},
+        "invalidation_keys": None,
+    }
+
+
+def _nonempty(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def validate_policy(data: Any) -> tuple[dict[str, Any] | None, list[str]]:
+    """Validate an independently supplied policy; never fill a missing choice."""
+    if not isinstance(data, dict):
+        return None, ["policy is not a JSON object"]
+    policy = {key: value for key, value in data.items() if not key.startswith("_")}
+    template = {key: value for key, value in policy_template().items() if not key.startswith("_")}
+    problems: list[str] = []
+    for key in template:
+        if key not in policy:
+            problems.append(f"policy missing {key}")
+    for key in sorted(set(policy) - set(template)):
+        problems.append(f"policy has unexpected {key}")
+
+    if policy.get("schema_version") != POLICY_SCHEMA_VERSION:
+        problems.append(f"policy schema_version must be {POLICY_SCHEMA_VERSION}")
+    for key in ("policy_id", "decision_owner"):
+        if not _nonempty(policy.get(key)):
+            problems.append(f"policy {key} must be a non-empty string")
+    baseline = policy.get("baseline")
+    candidate = policy.get("candidate")
+    if baseline not in ("oneshot", "worker"):
+        problems.append("policy baseline must be oneshot or worker")
+    if candidate not in ("oneshot", "worker"):
+        problems.append("policy candidate must be oneshot or worker")
+    if baseline == candidate:
+        problems.append("policy baseline and candidate must differ")
+
+    cells = policy.get("supported_cells")
+    if not isinstance(cells, list) or not cells or not all(_nonempty(cell) for cell in cells):
+        problems.append("policy supported_cells must be a non-empty list of cell ids")
+        cells = []
+    elif len(set(cells)) != len(cells):
+        problems.append("policy supported_cells contains duplicates")
+    known = set(performance_cells())
+    for cell in cells:
+        if cell not in known:
+            problems.append(f"policy supported_cells has unknown cell {cell}")
+
+    metrics = policy.get("metrics")
+    used_metrics = {_split_cell(cell)[1] for cell in cells if cell in known}
+    if not isinstance(metrics, dict):
+        problems.append("policy metrics must be an object")
+    else:
+        for metric in sorted(set(metrics) - set(PERFORMANCE_METRICS)):
+            problems.append(f"policy metrics has unknown metric {metric}")
+        for metric in PERFORMANCE_METRICS:
+            entry = metrics.get(metric)
+            if metric not in used_metrics:
+                continue
+            if not isinstance(entry, dict):
+                problems.append(f"policy metrics {metric} must be an object")
+                continue
+            if not _nonempty(entry.get("estimand")):
+                problems.append(f"policy metrics {metric} estimand must be declared")
+            if entry.get("limit") != METRIC_LIMIT[metric]:
+                problems.append(
+                    f"policy metrics {metric} limit must keep the inherited product "
+                    f"limit {METRIC_LIMIT[metric]}"
+                )
+            if entry.get("strict") is not (metric == "p50_delta"):
+                problems.append(f"policy metrics {metric} strict flag is wrong")
+
+    family = policy.get("family_alpha")
+    if not _finite_number(family) or not 0 < float(family) < 1:
+        problems.append("policy family_alpha must be a number in (0, 1)")
+        family = None
+    allocation = policy.get("error_allocation")
+    if not isinstance(allocation, dict):
+        problems.append("policy error_allocation must be an object")
+    else:
+        if set(allocation) != set(cells):
+            problems.append("policy error_allocation must name exactly the supported cells")
+        total = 0.0
+        for cell, share in allocation.items():
+            if not _finite_number(share) or float(share) <= 0:
+                problems.append(f"policy error_allocation {cell} must be a positive number")
+            else:
+                total += float(share)
+        if family is not None and total > float(family) + 1e-12:
+            problems.append(
+                f"policy error_allocation sums to {total!r}, above family_alpha {family!r}"
+            )
+
+    if policy.get("method") != "dkw-cdf-sequential":
+        problems.append("policy method must be dkw-cdf-sequential")
+    assumptions = policy.get("assumptions")
+    if (
+        not isinstance(assumptions, list)
+        or not assumptions
+        or not all(_nonempty(item) for item in assumptions)
+    ):
+        problems.append("policy assumptions must be a non-empty list of strings")
+    if policy.get("looks") != {"schedule": "every-block", "spending": SEQUENTIAL_SPENDING}:
+        problems.append("policy looks must predeclare every-block looks and the fixed spending")
+
+    controls = policy.get("environment_controls")
+    if not isinstance(controls, dict) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in controls.items()
+    ):
+        problems.append("policy environment_controls must map names to strings")
+
+    caps = policy.get("cost_caps")
+    if not isinstance(caps, dict):
+        problems.append("policy cost_caps must be an object")
+    else:
+        for key in COST_CAP_KEYS:
+            if not _positive_int(caps.get(key)):
+                problems.append(f"policy cost_caps {key} must be a positive integer")
+        for key in sorted(set(caps) - set(COST_CAP_KEYS)):
+            problems.append(f"policy cost_caps has unexpected {key}")
+
+    keys = policy.get("invalidation_keys")
+    if (
+        not isinstance(keys, list)
+        or not keys
+        or len(set(keys)) != len(keys)
+        or not all(key in DEPENDENCY_KEYS for key in keys)
+    ):
+        problems.append("policy invalidation_keys must be unique declared dependency names")
+
+    if problems:
+        return None, problems
+    return policy, []
+
+
+def policy_digest(policy: dict[str, Any]) -> str:
+    """Canonical identity of one validated policy."""
+    canonical = json.dumps(policy, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def _finite(value: Any) -> bool:
@@ -1381,17 +1748,300 @@ def _expected_burst(name: str) -> int:
     return burst - (8 if burst >= 40 else 1)
 
 
+# -- Sequential inference ----------------------------------------------------
+
+
+def _spend_fraction(look: int) -> float:
+    """Share of a cell's alpha spent at look k; the sum over all looks is 1."""
+    if look < 1:
+        raise ValueError("looks start at 1")
+    return 1.0 / (look * (look + 1))
+
+
+def _dkw_from_sorted(
+    ordered: list[float], quantile: float, delta: float
+) -> tuple[float, float | None]:
+    """DKW band from an already sorted sample (incremental in the look loop)."""
+    count = len(ordered)
+    if count == 0:
+        return 0.0, None
+    epsilon = math.sqrt(math.log(2.0 / delta) / (2.0 * count))
+
+    def invert(target: float) -> float | None:
+        if target <= 0.0:
+            return 0.0
+        if target > 1.0:
+            return None
+        rank = max(1, min(count, math.ceil(target * count)))
+        return ordered[rank - 1]
+
+    lower = invert(quantile - epsilon)
+    return (0.0 if lower is None else lower), invert(quantile + epsilon)
+
+
+def _dkw_quantile(
+    samples: list[float], quantile: float, delta: float
+) -> tuple[float, float | None]:
+    """Distribution-free CDF band inverted at one quantile.
+
+    epsilon = sqrt(log(2/delta)/(2n)) by DKW. Latency has nonnegative
+    support, so the lower end is 0 when the rank is unavailable. The upper
+    end is open (None) when q+epsilon > 1: an unknown tail is never clipped
+    to the observed maximum.
+    """
+    return _dkw_from_sorted(sorted(samples), quantile, delta)
+
+
+def _hoeffding_radius(delta: float, count: int) -> float:
+    """Two-sided Hoeffding radius for bounded independent observations."""
+    return math.sqrt(2.0 * math.log(2.0 / delta) / count)
+
+
+@dataclass(frozen=True)
+class _Block:
+    index: int
+    order: tuple[str, ...]
+    samples: dict[str, tuple[float, ...]]
+    requests: dict[str, int]
+    unchanged: dict[str, int]
+    failures: dict[str, int]
+    warmups: dict[str, int]
+    process_starts: dict[str, int]
+    wall_s: dict[str, float]
+    representative: int
+
+
+def _representative(index: int, count: int) -> int:
+    """Predeclared representative draw: seeded by the block id, not the data.
+
+    One draw per independent block preserves the request-level estimand
+    without treating correlated calls inside a warm process as replicates.
+    """
+    return random.Random(SEED + index).randrange(count)
+
+
+def _blocks_problems(raw: Any) -> list[str]:
+    """Structural problems in raw matched blocks; every failure is retained."""
+    if not isinstance(raw, list) or not raw:
+        return ["blocks must be a non-empty list"]
+    problems: list[str] = []
+    orders: Counter[tuple[str, ...]] = Counter()
+    for index, block in enumerate(raw):
+        if not isinstance(block, dict):
+            problems.append(f"block {index} is not an object")
+            continue
+        if block.get("block") != index:
+            problems.append(f"block {index} has id {block.get('block')!r}")
+        order = block.get("order")
+        if not isinstance(order, list) or len(order) != 2 or set(order) != {"oneshot", "worker"}:
+            problems.append(f"block {index} order is not a permutation of both arms")
+        else:
+            orders[tuple(order)] += 1
+        arms = block.get("arms")
+        if not isinstance(arms, dict) or set(arms) != {"oneshot", "worker"}:
+            problems.append(f"block {index} must carry both arms exactly once")
+            continue
+        lengths: dict[str, int] = {}
+        for arm_name in ("oneshot", "worker"):
+            arm = arms.get(arm_name)
+            if not isinstance(arm, dict):
+                problems.append(f"block {index}/{arm_name} is not an object")
+                continue
+            samples = arm.get("samples")
+            if (
+                not isinstance(samples, list)
+                or not samples
+                or not all(_finite_number(value) and value >= 0 for value in samples)
+            ):
+                problems.append(f"block {index}/{arm_name} has malformed samples")
+                continue
+            lengths[arm_name] = len(samples)
+            for field in ("requests", "warmup_requests", "unchanged", "failures", "process_starts"):
+                if not _count(arm.get(field)):
+                    problems.append(f"block {index}/{arm_name} has malformed {field}")
+            if not _finite_number(arm.get("wall_s")) or arm["wall_s"] < 0:
+                problems.append(f"block {index}/{arm_name} has malformed wall_s")
+            if arm.get("requests") != len(samples):
+                problems.append(f"block {index}/{arm_name} requests do not match samples")
+            if arm.get("unchanged", 0) > arm.get("requests", 0):
+                problems.append(f"block {index}/{arm_name} unchanged exceeds requests")
+            if arm.get("failures", 0) > arm.get("requests", 0):
+                problems.append(f"block {index}/{arm_name} failures exceed requests")
+        if len(set(lengths.values())) > 1:
+            problems.append(f"block {index} arms have unequal exposure")
+        representative = block.get("representative_ordinal")
+        if lengths:
+            size = min(lengths.values())
+            if not _count(representative) or representative >= size:
+                problems.append(f"block {index} has malformed representative ordinal")
+            elif representative != _representative(index, size):
+                problems.append(f"block {index} representative ordinal is not the predeclared draw")
+    if (
+        orders
+        and abs(orders.get(("oneshot", "worker"), 0) - orders.get(("worker", "oneshot"), 0)) > 1
+    ):
+        problems.append("arm order is not balanced across blocks")
+    return problems
+
+
+def _parse_blocks(raw: list[dict[str, Any]]) -> list[_Block]:
+    blocks: list[_Block] = []
+    for index, block in enumerate(raw):
+        arms = block["arms"]
+        blocks.append(
+            _Block(
+                index=index,
+                order=tuple(block["order"]),
+                samples={name: tuple(arm["samples"]) for name, arm in arms.items()},
+                requests={name: arm["requests"] for name, arm in arms.items()},
+                unchanged={name: arm["unchanged"] for name, arm in arms.items()},
+                failures={name: arm["failures"] for name, arm in arms.items()},
+                warmups={name: arm["warmup_requests"] for name, arm in arms.items()},
+                process_starts={name: arm["process_starts"] for name, arm in arms.items()},
+                wall_s={name: arm["wall_s"] for name, arm in arms.items()},
+                representative=block["representative_ordinal"],
+            )
+        )
+    return blocks
+
+
+def _verdict(metric: str, lower: float | None, upper: float | None) -> dict[str, Any]:
+    limit = METRIC_LIMIT[metric]
+    if lower is None or upper is None:
+        return {"status": "UNPROVEN", "reason": "open or invalid bound"}
+    if metric == "p50_delta":
+        if upper < limit:
+            return {"status": "PASS", "reason": "whole interval shows a strict improvement"}
+        if lower >= limit:
+            return {"status": "FAIL", "reason": "whole interval violates the strict improvement"}
+    else:
+        if upper <= limit:
+            return {"status": "PASS", "reason": f"whole interval at or below {limit}"}
+        if lower > limit:
+            return {"status": "FAIL", "reason": f"whole interval above {limit}"}
+    return {
+        "status": "UNPROVEN",
+        "reason": (f"interval [{lower:.6g}, {upper:.6g}] contains the limit {limit}"),
+    }
+
+
+def _cell_status(
+    metric: str,
+    blocks: list[_Block],
+    alpha_share: float,
+    baseline: str,
+    candidate: str,
+) -> dict[str, Any]:
+    """Evaluate one cell after every block until it resolves or runs out.
+
+    Sorted samples are maintained incrementally so a long look sequence stays
+    cheap; every look still uses exactly the DKW/Hoeffding formula.
+    """
+    failed = [
+        block.index for block in blocks if block.failures[baseline] or block.failures[candidate]
+    ]
+    if failed:
+        return {
+            "status": "FAIL",
+            "reason": f"failed request retained in block {failed[0]}",
+            "looks": [],
+            "spent_alpha": 0.0,
+        }
+    looks: list[dict[str, Any]] = []
+    spent = 0.0
+    status, reason = "UNPROVEN", "no look yet"
+    base_sorted: list[float] = []
+    cand_sorted: list[float] = []
+    differences: list[float] = []
+    running = 0.0
+    for look, block in enumerate(blocks, start=1):
+        delta = alpha_share * _spend_fraction(look)
+        spent += delta
+        if metric in METRIC_QUANTILE:
+            bisect.insort(base_sorted, block.samples[baseline][block.representative])
+            bisect.insort(cand_sorted, block.samples[candidate][block.representative])
+            quantile = METRIC_QUANTILE[metric]
+            base_low, base_high = _dkw_from_sorted(base_sorted, quantile, delta)
+            cand_low, cand_high = _dkw_from_sorted(cand_sorted, quantile, delta)
+            if base_high is None or cand_high is None:
+                lower = upper = None
+            elif metric == "p50_delta":
+                lower = cand_low - base_high
+                upper = cand_high - base_low
+            elif base_low <= 0 or cand_low <= 0:
+                lower = upper = None
+            else:
+                lower = cand_low / base_high
+                upper = cand_high / base_low
+        else:
+            difference = (block.unchanged[candidate] / block.requests[candidate]) - (
+                block.unchanged[baseline] / block.requests[baseline]
+            )
+            differences.append(difference)
+            running += difference
+            mean = running / len(differences)
+            radius = _hoeffding_radius(delta, len(differences))
+            lower = max(-1.0, mean - radius)
+            upper = min(1.0, mean + radius)
+        verdict = _verdict(metric, lower, upper)
+        looks.append(
+            {
+                "look": look,
+                "n": look,
+                "delta": delta,
+                "spent": spent,
+                "lower": lower,
+                "upper": upper,
+                "status": verdict["status"],
+                "reason": verdict["reason"],
+            }
+        )
+        status, reason = verdict["status"], verdict["reason"]
+        if status in ("PASS", "FAIL"):
+            break
+    return {"status": status, "reason": reason, "looks": looks, "spent_alpha": spent}
+
+
+def _minimum_blocks_for_finite_p95(alpha_share: float) -> int | None:
+    """Smallest look count whose DKW upper p95 bound is finite.
+
+    The upper bound exists only while epsilon < 1 - q. Spending shrinks with
+    the look count, so solve the fixed point rather than assuming look 1.
+    """
+    count = 1
+    while count < 10_000_000:
+        delta = alpha_share * _spend_fraction(count)
+        epsilon = math.sqrt(math.log(2.0 / delta) / (2.0 * count))
+        if epsilon < 1.0 - METRIC_QUANTILE["p95_ratio"]:
+            return count
+        needed = math.ceil(
+            math.log(2.0 / delta) / (2.0 * (1.0 - METRIC_QUANTILE["p95_ratio"]) ** 2)
+        )
+        count = max(count + 1, needed)
+    return None
+
+
 def qualification(
-    report: dict[str, Any], *, quick: bool = False, expected_digest: str | None = None
+    report: dict[str, Any],
+    *,
+    quick: bool = False,
+    expected_digest: str | None = None,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fresh qualification against the trusted context of this checkout.
 
     Expected values come from the environment, never from the report under
     test. A report from another revision, tree, runtime, platform or oracle is
     rejected. `expected_digest` is only a redundant caller check: it can add a
-    reason but can never bypass the trusted context. Exact historical replay
+    reason but can never bypass the trusted context. The policy for sequential
+    evidence is supplied independently of the report. Exact historical replay
     goes through `replay_qualification` or a registered immutable fixture.
     """
+    if (
+        report.get("kind") == "worker-paired-evidence"
+        and report.get("schema_version") == EVIDENCE_SCHEMA_VERSION
+    ):
+        return _qualify_v3(report, policy=policy, context=_trusted_versions(), quick=quick)
     # Exact replay of a registered immutable fixture trusts no report field:
     # the whole-report identity already proved it.
     context = None if _historical_fixture(report) is not None else _trusted_versions()
@@ -1455,12 +2105,18 @@ def _qualify(
     quick: bool,
     context: dict[str, Any] | None,
     expected_digest: str | None = None,
+    performance: dict[str, Any] | None = None,
+    require_workloads: bool = True,
+    extra_insufficient: list[str] | None = None,
 ) -> dict[str, Any]:
     """Evidence-driven qualification with a separate status per configuration.
 
     Old reports without request-level proof are incomplete, not promotable.
+    ``performance`` replaces the fixed-count point checks with sequential
+    decisions; ``require_workloads`` is false for a partial sequential trace
+    whose uncovered workloads are reported as UNPROVEN instead.
     """
-    insufficient: list[str] = []
+    insufficient: list[str] = list(extra_insufficient or [])
     scoped: dict[str, list[str]] = {}
     transport: list[str] = []
     renderer: list[str] = []
@@ -1499,8 +2155,11 @@ def _qualify(
     if quick:
         insufficient.append("quick run cannot qualify a default")
     pairs = report.get("pairs")
-    if not isinstance(pairs, int) or isinstance(pairs, bool) or pairs < MIN_PAIRS:
-        insufficient.append(f"fewer than {MIN_PAIRS} matched pairs: {pairs!r}")
+    if performance is None:
+        if not isinstance(pairs, int) or isinstance(pairs, bool) or pairs < 1:
+            insufficient.append(f"missing matched pairs: {pairs!r}")
+        if report.get("diagnostic_only") is True and historical is None:
+            insufficient.append("fixed-count diagnostic run has no promotion authority")
 
     workloads = report.get("workloads")
     if not isinstance(workloads, dict):
@@ -1509,7 +2168,8 @@ def _qualify(
     for name in REQUIRED_WORKLOADS:
         entry = workloads.get(name)
         if not isinstance(entry, dict):
-            insufficient.append(f"missing required workload {name}")
+            if require_workloads:
+                insufficient.append(f"missing required workload {name}")
             continue
         for phase in ("sequential", "burst"):
             for arm in ("oneshot", "worker"):
@@ -1520,14 +2180,16 @@ def _qualify(
                 scope_reasons(f"{arm}:legacy").extend(integrity)
                 insufficient.extend(malformed)
         sequential = entry.get("sequential") or {}
-        for arm in ("oneshot", "worker"):
-            summary = sequential.get(arm)
-            if isinstance(summary, dict) and isinstance(pairs, int):
-                expected = _expected_requests(name, pairs)
-                if summary.get("requests") != expected:
-                    insufficient.append(
-                        f"{name}/{arm}: {summary.get('requests')!r} requests, expected {expected}"
-                    )
+        if performance is None:
+            for arm in ("oneshot", "worker"):
+                summary = sequential.get(arm)
+                if isinstance(summary, dict) and isinstance(pairs, int):
+                    expected = _expected_requests(name, pairs)
+                    if summary.get("requests") != expected:
+                        insufficient.append(
+                            f"{name}/{arm}: {summary.get('requests')!r} requests, "
+                            f"expected {expected}"
+                        )
         burst = entry.get("burst") or {}
         for arm in ("oneshot", "worker"):
             summary = burst.get(arm)
@@ -1537,27 +2199,39 @@ def _qualify(
                     f"expected {_expected_burst(name)}"
                 )
 
-    improved = 0
-    for name in REQUIRED_WORKLOADS:
-        entry = workloads.get(name) or {}
-        sequential = entry.get("sequential") or {}
-        oneshot = sequential.get("oneshot") or {}
-        worker = sequential.get("worker") or {}
-        if not (
-            _finite(oneshot.get("p50_ms"))
-            and _finite(worker.get("p50_ms"))
-            and _finite(oneshot.get("p95_ms"))
-            and _finite(worker.get("p95_ms"))
-        ):
-            continue
-        if worker["p50_ms"] < oneshot["p50_ms"]:
-            improved += 1
-        if worker["p95_ms"] > oneshot["p95_ms"] * P95_LIMIT:
-            transport.append(f"{name}: worker warm p95 above {P95_LIMIT}x one-shot")
-        if worker["fallback_rate"] > oneshot["fallback_rate"] + FALLBACK_ALLOWANCE:
-            transport.append(f"{name}: worker fallback rate increase above {FALLBACK_ALLOWANCE}")
-    if improved == 0:
-        transport.append("no warm p50 latency improvement")
+    performance_failures: list[str] = []
+    if performance is None:
+        improved = 0
+        for name in REQUIRED_WORKLOADS:
+            entry = workloads.get(name) or {}
+            sequential = entry.get("sequential") or {}
+            oneshot = sequential.get("oneshot") or {}
+            worker = sequential.get("worker") or {}
+            if not (
+                _finite(oneshot.get("p50_ms"))
+                and _finite(worker.get("p50_ms"))
+                and _finite(oneshot.get("p95_ms"))
+                and _finite(worker.get("p95_ms"))
+            ):
+                continue
+            if worker["p50_ms"] < oneshot["p50_ms"]:
+                improved += 1
+            if worker["p95_ms"] > oneshot["p95_ms"] * P95_LIMIT:
+                transport.append(f"{name}: worker warm p95 above {P95_LIMIT}x one-shot")
+            if worker["fallback_rate"] > oneshot["fallback_rate"] + FALLBACK_ALLOWANCE:
+                transport.append(
+                    f"{name}: worker fallback rate increase above {FALLBACK_ALLOWANCE}"
+                )
+        if improved == 0:
+            transport.append("no warm p50 latency improvement")
+    else:
+        for cell, decision in sorted(performance.get("cells", {}).items()):
+            if decision.get("status") == "FAIL":
+                performance_failures.append(
+                    f"performance {cell}: {decision.get('reason', 'failed')}"
+                )
+        # UNPROVEN cells are reported in the typed performance section: they
+        # block promotion but do not erase a separately qualified configuration.
 
     sustained = report.get("sustained_run")
     if not isinstance(sustained, dict):
@@ -1698,16 +2372,22 @@ def _qualify(
             insufficient.append("context tables: malformed byte counts")
 
     worker_legacy = (
-        insufficient + scope_reasons("oneshot:legacy") + scope_reasons("worker:legacy") + transport
+        insufficient
+        + performance_failures
+        + scope_reasons("oneshot:legacy")
+        + scope_reasons("worker:legacy")
+        + transport
     )
     adaptive_oneshot = (
         insufficient
+        + performance_failures
         + scope_reasons("oneshot:adaptive")
         + scope_reasons("oneshot:legacy")
         + renderer
     )
     adaptive_worker = (
         insufficient
+        + performance_failures
         + scope_reasons("worker:adaptive")
         + scope_reasons("worker:legacy")
         + renderer
@@ -1715,6 +2395,7 @@ def _qualify(
     )
     combined = (
         insufficient
+        + performance_failures
         + [reason for scope in sorted(scoped) for reason in scoped[scope]]
         + transport
         + renderer
@@ -1751,6 +2432,240 @@ def _qualify(
     }
 
 
+def _ledger_problems(ledger: Any, policy: dict[str, Any]) -> list[str]:
+    """Spending is recomputed from the policy, never trusted from the report."""
+    if not isinstance(ledger, list):
+        return ["alpha ledger missing"]
+    problems: list[str] = []
+    seen: set[tuple[Any, Any]] = set()
+    total = 0.0
+    for entry in ledger:
+        if not isinstance(entry, dict):
+            problems.append("alpha ledger entry is not an object")
+            continue
+        cell = entry.get("cell")
+        look = entry.get("look")
+        if (cell, look) in seen:
+            problems.append(f"alpha ledger repeats {cell} look {look}")
+        seen.add((cell, look))
+        share = policy["error_allocation"].get(cell)
+        if share is None:
+            problems.append(f"alpha ledger names unsupported cell {cell}")
+        else:
+            expected = share * _spend_fraction(look)
+            if entry.get("delta") != expected:
+                problems.append(
+                    f"alpha ledger delta for {cell} look {look} is not the policy spend"
+                )
+        delta = entry.get("delta")
+        if _finite_number(delta):
+            total += float(delta)
+    if total > policy["family_alpha"] + 1e-12:
+        problems.append(
+            f"alpha ledger spends {total!r}, above family_alpha {policy['family_alpha']!r}"
+        )
+    return problems
+
+
+def _budget_problems(
+    evidence: dict[str, Any], policy: dict[str, Any], blocks: dict[str, Any]
+) -> list[str]:
+    problems: list[str] = []
+    budget = evidence.get("budget")
+    caps = policy["cost_caps"]
+    if not isinstance(budget, dict):
+        return ["budget section missing"]
+    used = budget.get("used")
+    if not isinstance(used, dict):
+        return ["budget used section missing"]
+    for key in ("max_requests", "max_process_starts", "max_wall_seconds"):
+        value = used.get(key)
+        if not _count(value) and not _finite_number(value):
+            problems.append(f"budget used {key} is malformed")
+        elif value > caps[key]:
+            problems.append(f"budget used {key} {value!r} exceeds cap {caps[key]}")
+    if not _count(used.get("blocks")):
+        problems.append("budget used blocks is malformed")
+    requests = 0
+    starts = 0
+    wall = 0.0
+    for workload, raw in blocks.items():
+        if isinstance(raw, list) and len(raw) > caps["max_blocks_per_cell"]:
+            problems.append(f"{workload}: more blocks than the per-cell cap")
+        for block in raw if isinstance(raw, list) else []:
+            for arm in (block.get("arms") or {}).values():
+                requests += arm.get("requests", 0) + arm.get("warmup_requests", 0)
+                starts += arm.get("process_starts", 0)
+                wall += arm.get("wall_s", 0.0)
+    if used.get("requests") != requests:
+        problems.append(
+            f"budget requests {used.get('requests')!r} do not match raw blocks {requests}"
+        )
+    if used.get("process_starts") != starts:
+        problems.append(
+            f"budget process_starts {used.get('process_starts')!r} do not match raw blocks {starts}"
+        )
+    if not _finite_number(used.get("wall_seconds")) or used["wall_seconds"] + 1e-9 < wall:
+        problems.append("budget wall_seconds is below the measured arm wall time")
+    return problems
+
+
+def _sequential_performance(
+    evidence: dict[str, Any], policy: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Recompute every performance cell from raw blocks and the supplied policy."""
+    if policy is None:
+        return {
+            "status": "UNPROVEN",
+            "cells": {},
+            "reasons": ["policy not supplied: no performance claim can be established"],
+        }
+    problems: list[str] = []
+    cells: dict[str, dict[str, Any]] = {}
+    raw_blocks = evidence.get("blocks")
+    recorded = evidence.get("cells")
+    if not isinstance(raw_blocks, dict):
+        raw_blocks = {}
+    if not isinstance(recorded, dict):
+        problems.append("cells section missing")
+        recorded = {}
+
+    for workload in REQUIRED_WORKLOADS:
+        supported = [cell for cell in policy["supported_cells"] if _split_cell(cell)[0] == workload]
+        if not supported:
+            continue
+        raw = raw_blocks.get(workload, [])
+        if not raw:
+            for cell in supported:
+                cells[cell] = {"status": "UNPROVEN", "reason": "no blocks collected"}
+            continue
+        block_problems = _blocks_problems(raw)
+        parsed = _parse_blocks(raw) if not block_problems else []
+        for cell in supported:
+            metric = _split_cell(cell)[1]
+            entry = (recorded.get(workload) or {}).get(metric)
+            if not isinstance(entry, dict):
+                problems.append(f"{cell}: recorded decision missing")
+                cells[cell] = {"status": "UNPROVEN", "reason": "no recorded decision"}
+                continue
+            if entry.get("reused") is True:
+                expected = _declared_dependencies(
+                    entry.get("dependencies"), policy["invalidation_keys"]
+                )
+                current = _declared_dependencies(
+                    _cell_dependencies(workload, policy), policy["invalidation_keys"]
+                )
+                if expected is None or current is None or expected != current:
+                    problems.append(f"{cell}: reused evidence does not match current dependencies")
+                if not _nonempty(entry.get("original_revision")):
+                    problems.append(f"{cell}: reused evidence has no original revision")
+                if not _nonempty(entry.get("source_evidence_sha256")):
+                    problems.append(f"{cell}: reused evidence has no source digest")
+                cells[cell] = {
+                    "status": entry.get("status"),
+                    "reason": entry.get("reason", ""),
+                    "reused": True,
+                }
+                continue
+            if block_problems:
+                problems.extend(f"{workload}: {problem}" for problem in block_problems)
+                cells[cell] = {"status": "UNPROVEN", "reason": "malformed raw blocks"}
+                continue
+            recomputed = _cell_status(
+                metric,
+                parsed,
+                policy["error_allocation"][cell],
+                policy["baseline"],
+                policy["candidate"],
+            )
+            if any(
+                entry.get(key) != recomputed[key]
+                for key in ("status", "reason", "looks", "spent_alpha")
+            ):
+                problems.append(f"{cell}: recorded decision does not match raw evidence")
+            cells[cell] = {
+                "status": recomputed["status"],
+                "reason": recomputed["reason"],
+            }
+
+    for cell in performance_cells():
+        if cell not in cells:
+            cells[cell] = {
+                "status": "UNPROVEN",
+                "reason": "no policy allocation for this required cell",
+            }
+
+    problems.extend(_ledger_problems(evidence.get("alpha_ledger"), policy))
+    problems.extend(_budget_problems(evidence, policy, raw_blocks))
+    sustained_missing = not isinstance(evidence.get("sustained_run"), dict)
+
+    status = "UNPROVEN"
+    if any(cell["status"] == "FAIL" for cell in cells.values()) or problems:
+        status = "FAIL"
+    elif all(cell["status"] == "PASS" for cell in cells.values()) and not sustained_missing:
+        status = "PASS"
+    reasons = [
+        f"{cell}: {decision.get('reason', decision['status'])}"
+        for cell, decision in sorted(cells.items())
+        if decision["status"] != "PASS"
+    ]
+    if sustained_missing:
+        reasons.append("sustained resource exposure not measured")
+    return {
+        "status": status,
+        "cells": cells,
+        "reasons": _dedupe(problems + reasons),
+        "problems": _dedupe(problems),
+        "alpha_spent": sum(
+            float(entry.get("delta", 0.0))
+            for entry in evidence.get("alpha_ledger") or []
+            if isinstance(entry, dict)
+        ),
+        "policy_id": policy["policy_id"],
+        "policy_sha256": policy_digest(policy),
+    }
+
+
+def _qualify_v3(
+    evidence: dict[str, Any],
+    *,
+    policy: dict[str, Any] | None,
+    context: dict[str, Any] | None,
+    quick: bool,
+) -> dict[str, Any]:
+    """Qualify versioned sequential evidence; legacy reports never reach here."""
+    view = {
+        "schema_version": QUALIFICATION_SCHEMA_VERSION,
+        "kind": "worker-paired-benchmark",
+        "evidence_kind": evidence.get("evidence_kind"),
+        "versions": evidence.get("versions"),
+        "input_bytes": evidence.get("input_bytes"),
+        "workloads": evidence.get("workloads"),
+        "renderer_paired": evidence.get("renderer_paired"),
+        "renderer_matrix": evidence.get("renderer_matrix"),
+        "mixed_burst": evidence.get("mixed_burst"),
+        "context_tables": evidence.get("context_tables"),
+        "hook_runs": evidence.get("hook_runs"),
+        "sustained_run": evidence.get("sustained_run"),
+    }
+    performance = _sequential_performance(evidence, policy)
+    result = _qualify(
+        view,
+        quick=quick,
+        context=context,
+        performance=performance,
+        require_workloads=True,
+        extra_insufficient=_dependency_problems(evidence.get("dependencies"), policy),
+    )
+    result["performance"] = performance
+    result["evidence"] = {
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        "kind": evidence.get("kind"),
+        "decision_id": evidence.get("decision_id"),
+    }
+    return result
+
+
 def _dedupe(reasons: list[str]) -> list[str]:
     seen: dict[str, None] = {}
     for reason in reasons:
@@ -1758,9 +2673,14 @@ def _dedupe(reasons: list[str]) -> list[str]:
     return list(seen)
 
 
-def qualification_reasons(report: dict[str, Any], *, quick: bool = False) -> list[str]:
+def qualification_reasons(
+    report: dict[str, Any],
+    *,
+    quick: bool = False,
+    policy: dict[str, Any] | None = None,
+) -> list[str]:
     """Flattened reasons from the versioned qualification report."""
-    return qualification(report, quick=quick)["reasons"]
+    return qualification(report, quick=quick, policy=policy)["reasons"]
 
 
 def verdict_exit_code(qualification_report: dict[str, Any], *, quick: bool) -> int:
@@ -1820,26 +2740,560 @@ def _serialize_report(report: dict[str, Any]) -> str:
     return json.dumps(report, indent=2, sort_keys=True)
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pairs", type=int, default=30)
-    parser.add_argument("--quick", action="store_true")
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--only", default=None, help=argparse.SUPPRESS)
-    args = parser.parse_args(argv)
-    pairs = 5 if args.quick else args.pairs
-    bun = shutil.which("bun")
-    if bun is None:
-        print("bun is required for the bridge benchmark", file=sys.stderr)
-        return 2
+def _load_artifact(path: str | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    try:
+        value = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _policy_file(path: str | None) -> tuple[dict[str, Any] | None, list[str]]:
+    if path is None:
+        return None, ["no policy supplied (--policy)"]
+    data = _load_artifact(path)
+    if data is None:
+        return None, [f"policy unavailable or not an object: {path}"]
+    return validate_policy(data)
+
+
+def _decision_id(policy: dict[str, Any]) -> str:
+    declared = {
+        "policy_id": policy["policy_id"],
+        "policy_sha256": policy_digest(policy),
+        "family_alpha": policy["family_alpha"],
+        "baseline": policy["baseline"],
+        "candidate": policy["candidate"],
+        "supported_cells": sorted(policy["supported_cells"]),
+    }
+    return hashlib.sha256(json.dumps(declared, sort_keys=True).encode()).hexdigest()
+
+
+def _requests_per_run(workload: str) -> int:
+    """Fixture size per workload; not a sample count."""
+    return {"near_limit": 3, "large_unicode": 10}.get(workload, 20)
+
+
+def _reusable_cells(
+    previous: dict[str, Any] | None,
+    policy: dict[str, Any],
+    workload: str,
+    supported: list[str],
+) -> dict[str, dict[str, Any]]:
+    if (
+        not isinstance(previous, dict)
+        or previous.get("schema_version") != EVIDENCE_SCHEMA_VERSION
+        or previous.get("mode") != "qualify"
+    ):
+        return {}
+    current = _declared_dependencies(
+        _cell_dependencies(workload, policy), policy["invalidation_keys"]
+    )
+    reusable: dict[str, dict[str, Any]] = {}
+    for cell in supported:
+        metric = _split_cell(cell)[1]
+        entry = ((previous.get("cells") or {}).get(workload) or {}).get(metric)
+        if not isinstance(entry, dict) or entry.get("status") != "PASS":
+            continue
+        original = _declared_dependencies(entry.get("dependencies"), policy["invalidation_keys"])
+        if original is not None and current is not None and original == current:
+            reusable[cell] = entry
+    return reusable
+
+
+def _environment_control_problems(policy: dict[str, Any]) -> list[str]:
+    """A declared control is enforced, never assumed."""
+    problems: list[str] = []
+    for name, expected in sorted(policy["environment_controls"].items()):
+        actual = os.environ.get(name)
+        if expected == "unset":
+            if actual is not None:
+                problems.append(f"environment control {name} must be unset")
+        elif actual != expected:
+            problems.append(
+                f"environment control {name} is {actual!r}, policy requires {expected!r}"
+            )
+    return problems
+
+
+def _budget_stop(budget: dict[str, Any], requests: int, starts: int) -> str | None:
+    if time.monotonic() >= budget["deadline"]:
+        return "monotonic deadline reached"
+    if budget["used"]["requests"] + requests > budget["declared"]["max_requests"]:
+        return "request budget exhausted"
+    if budget["used"]["process_starts"] + starts > budget["declared"]["max_process_starts"]:
+        return "process-start budget exhausted"
+    return None
+
+
+def _expected_costs(policy: dict[str, Any] | None) -> dict[str, Any]:
+    if policy is None:
+        return {"provenance": "unknown: no validated policy", "per_workload_upper": {}}
+    per_workload: dict[str, Any] = {}
+    for workload in REQUIRED_WORKLOADS:
+        if not any(_split_cell(cell)[0] == workload for cell in policy["supported_cells"]):
+            continue
+        per_run = _requests_per_run(workload)
+        blocks = policy["cost_caps"]["max_blocks_per_cell"]
+        per_workload[workload] = {
+            "blocks_upper": blocks,
+            "requests_upper": blocks * 2 * (1 + per_run),
+            "process_starts_upper": blocks * 2 * (2 + per_run),
+        }
+    return {
+        "provenance": "worst case from the policy cost caps; a budget, not a promise",
+        "per_workload_upper": per_workload,
+        "wall_seconds_cap": policy["cost_caps"]["max_wall_seconds"],
+    }
+
+
+def _plan_performance(policy: dict[str, Any] | None) -> dict[str, Any]:
+    """Plan mode collects nothing, so every performance cell is UNPROVEN."""
+    cells = {
+        metric: {"status": "UNPROVEN", "reason": "no sequential evidence was collected"}
+        for metric in PERFORMANCE_METRICS
+    }
+    if policy is not None:
+        shares = [
+            policy["error_allocation"][cell]
+            for cell in policy["supported_cells"]
+            if _split_cell(cell)[1] == "p95_ratio"
+        ]
+        if shares:
+            minimum = _minimum_blocks_for_finite_p95(min(shares))
+            cap = policy["cost_caps"]["max_blocks_per_cell"]
+            if minimum is not None and minimum > cap:
+                cells["p95_ratio"]["reason"] = (
+                    f"upper p95 rank unreachable: ~{minimum} blocks at the smallest "
+                    f"alpha share; cap {cap}"
+                )
+    cells["sustained_run"] = {
+        "status": "UNPROVEN",
+        "reason": "not run in plan mode: a distinct 200-request exposure contract",
+    }
+    return {"claim_status": "UNPROVEN", "cells": cells}
+
+
+def _deferred_work(policy: dict[str, Any] | None) -> list[str]:
+    if policy is None:
+        return ["all performance work: no validated policy supplies risks or budgets"]
+    deferred: list[str] = []
+    for cell in performance_cells():
+        if cell not in policy["supported_cells"]:
+            deferred.append(f"{cell}: no policy allocation, remains UNPROVEN")
+    for cell in policy["supported_cells"]:
+        if _split_cell(cell)[1] != "p95_ratio":
+            continue
+        minimum = _minimum_blocks_for_finite_p95(policy["error_allocation"][cell])
+        cap = policy["cost_caps"]["max_blocks_per_cell"]
+        if minimum is not None and minimum > cap:
+            deferred.append(
+                f"{cell}: upper p95 rank unreachable (~{minimum} blocks at this alpha "
+                f"share; cap {cap}), so no run is started for it"
+            )
+    deferred.append(
+        "sustained 200-request exposure: a distinct resource contract, only when "
+        "invalidated and affordable"
+    )
+    deferred.append(
+        "full renderer matrix, both mixed orders and hook generations: required for "
+        "a complete release decision, not for plan or smoke"
+    )
+    return deferred
+
+
+def _build_plan(
+    policy: dict[str, Any] | None,
+    policy_problems: list[str],
+    previous: dict[str, Any] | None,
+    previous_path: str | None,
+    policy_path: str | None = None,
+) -> dict[str, Any]:
+    changed: list[str] = []
+    status = _git_output("status", "--porcelain", "-uall", "-z")
+    for entry in (status or b"").split(b"\0"):
+        if len(entry) > 3:
+            changed.append(os.fsdecode(entry[3:]))
+    reusable: list[dict[str, Any]] = []
+    invalidated: list[dict[str, Any]] = []
+    if policy is None:
+        invalidated.append(
+            {"evidence": previous_path or "previous", "reasons": ["no validated policy"]}
+        )
+    elif previous is None:
+        invalidated.append(
+            {
+                "evidence": previous_path or "previous",
+                "reasons": ["no prior sequential evidence artifact supplied"],
+            }
+        )
+    elif previous.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
+        invalidated.append(
+            {
+                "evidence": previous_path or "previous",
+                "reasons": [
+                    f"schema {previous.get('schema_version')!r} has no reusable dependency identity"
+                ],
+            }
+        )
+    else:
+        for workload in REQUIRED_WORKLOADS:
+            supported = [
+                cell for cell in policy["supported_cells"] if _split_cell(cell)[0] == workload
+            ]
+            reusable_cells = _reusable_cells(previous, policy, workload, supported)
+            for cell in supported:
+                if cell in reusable_cells:
+                    reusable.append(
+                        {
+                            "cell": cell,
+                            "evidence": previous.get("decision_id"),
+                            "original_revision": reusable_cells[cell].get("original_revision"),
+                            "rationale": "all declared dependencies unchanged",
+                        }
+                    )
+                    continue
+                entry = ((previous.get("cells") or {}).get(workload) or {}).get(
+                    _split_cell(cell)[1]
+                ) or {}
+                original = _declared_dependencies(
+                    entry.get("dependencies"), policy["invalidation_keys"]
+                )
+                current = _declared_dependencies(
+                    _cell_dependencies(workload, policy), policy["invalidation_keys"]
+                )
+                if original is None or current is None:
+                    reasons = ["no dependency identity in the prior evidence"]
+                else:
+                    reasons = [
+                        f"changed {key}"
+                        for key in policy["invalidation_keys"]
+                        if original.get(key) != current.get(key)
+                    ]
+                if entry.get("status") != "PASS":
+                    reasons.append(
+                        f"prior status {entry.get('status', 'absent')} is not reusable PASS"
+                    )
+                invalidated.append({"cell": cell, "reasons": reasons or ["not reusable"]})
+    return {
+        "kind": "worker-paired-plan",
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        "mode": "plan",
+        "benchmark_subprocesses_started": 0,
+        "versions": _versions(),
+        "dependencies": _dependency_identity(policy),
+        "policy": {
+            "path": policy_path,
+            "id": policy["policy_id"] if policy else None,
+            "sha256": policy_digest(policy) if policy else None,
+            "valid": policy is not None,
+            "problems": policy_problems,
+        },
+        "changed_paths": sorted(set(changed)),
+        "affected_claims": [
+            "C6 performance thresholds",
+            "C7 live readiness and provider cost (blocked: no live authorization)",
+        ],
+        "affected_cells": performance_cells()
+        + ["sustained_run"]
+        + [f"mixed_burst/{scenario}" for scenario in REQUIRED_MIXED_SCENARIOS],
+        "reusable_evidence": reusable,
+        "invalidated_evidence": invalidated,
+        "performance": _plan_performance(policy),
+        "expected_costs": _expected_costs(policy),
+        "budgets": policy["cost_caps"] if policy else "undeclared (no validated policy)",
+        "deferred_work": _deferred_work(policy),
+    }
+
+
+def _collect_smoke(
+    work: Path,
+    ws: Path,
+    python: str,
+    data: dict[str, str],
+    wrapper_log: Path,
+    cache: dict[str, bytes | None],
+    workload: str,
+) -> dict[str, Any]:
+    """One explicit functional comparison; no statistical claim."""
+    text = data[workload]
+    inputs = [text]
+    started = time.monotonic()
+    arms: dict[str, Any] = {}
+    for transport in ("oneshot", "worker"):
+        run = _run_bridge(
+            work,
+            ws,
+            python,
+            transport,
+            inputs,
+            warmup=0,
+            concurrency=1,
+            wrapper_log=wrapper_log,
+            phase="smoke",
+            workload=workload,
+            trial=0,
+        )
+        _verify_run(
+            ws,
+            run,
+            inputs,
+            lambda record: _intended_action(workload, record["renderer"]),
+            cache=cache,
+        )
+        arms[transport] = _summarize(_merge([run]))
+    return {
+        "kind": "worker-paired-smoke",
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        "mode": "smoke",
+        "evidence_kind": "measured",
+        "nonqualifying": True,
+        "reason": "wiring check only: one request per arm, no statistical claim",
+        "workload": workload,
+        "invocation": (
+            f"uv run python benchmarks/worker_paired.py --mode smoke --workload {workload} --json"
+        ),
+        "versions": _versions(),
+        "dependencies": _cell_dependencies(workload, None),
+        "requests": {
+            "measured": sum(arm["requests"] for arm in arms.values()),
+            "warmup": 0,
+        },
+        "process_starts": sum(arm["process_starts"] for arm in arms.values()),
+        "wall_seconds": round(time.monotonic() - started, 3),
+        "arms": arms,
+    }
+
+
+def _collect_sequential(
+    work: Path,
+    ws: Path,
+    python: str,
+    data: dict[str, str],
+    wrapper_log: Path,
+    cache: dict[str, bytes | None],
+    policy: dict[str, Any],
+    previous: dict[str, Any] | None,
+    resume: dict[str, Any] | None,
+) -> dict[str, Any]:
+    caps = policy["cost_caps"]
+    budget: dict[str, Any] = {
+        "declared": caps,
+        "used": {"blocks": 0, "requests": 0, "process_starts": 0, "wall_seconds": 0.0},
+        "deadline_seconds": caps["max_wall_seconds"],
+    }
+    budget["deadline"] = time.monotonic() + caps["max_wall_seconds"]
+    blocks: dict[str, list[dict[str, Any]]] = {}
+    cells: dict[str, dict[str, Any]] = {}
+    reuse: list[dict[str, Any]] = []
+    stop: dict[str, str] = {}
+    failures: list[str] = []
+    if resume is not None:
+        budget["used"] = dict(resume["budget"]["used"])
+        blocks = {name: list(raw) for name, raw in (resume.get("blocks") or {}).items()}
+        cells = {name: dict(entries) for name, entries in (resume.get("cells") or {}).items()}
+        reuse = list(resume.get("reuse") or [])
+        failures = list(resume.get("failures") or [])
+
+    for workload in REQUIRED_WORKLOADS:
+        supported = [cell for cell in policy["supported_cells"] if _split_cell(cell)[0] == workload]
+        if not supported:
+            stop[workload] = "no policy allocation"
+            continue
+        current = cells.setdefault(workload, {})
+        for cell, entry in _reusable_cells(previous, policy, workload, supported).items():
+            metric = _split_cell(cell)[1]
+            if (current.get(metric) or {}).get("status") == "PASS":
+                continue
+            current[metric] = {
+                "status": "PASS",
+                "reason": "reused evidence for unchanged dependencies",
+                "looks": [],
+                "spent_alpha": 0.0,
+                "reused": True,
+                "dependencies": entry.get("dependencies"),
+                "original_revision": entry.get("original_revision"),
+                "source_evidence_sha256": entry.get("source_evidence_sha256"),
+            }
+            reuse.append(
+                {
+                    "cell": cell,
+                    "original_revision": entry.get("original_revision"),
+                    "rationale": "all declared dependencies unchanged",
+                }
+            )
+
+        # A resumed cell is recomputed from its raw blocks; a recorded
+        # UNPROVEN look is not terminal by itself.
+        recorded_blocks = blocks.get(workload) or []
+        if recorded_blocks:
+            parsed_resume = _parse_blocks(recorded_blocks)
+            for cell in supported:
+                metric = _split_cell(cell)[1]
+                entry = current.get(metric) or {}
+                if entry.get("reused") or entry.get("status") in ("PASS", "FAIL"):
+                    continue
+                decision = _cell_status(
+                    metric,
+                    parsed_resume,
+                    policy["error_allocation"][cell],
+                    policy["baseline"],
+                    policy["candidate"],
+                )
+                decision["dependencies"] = _cell_dependencies(workload, policy)
+                current[metric] = decision
+
+        active = [
+            cell
+            for cell in supported
+            if (current.get(_split_cell(cell)[1]) or {}).get("status") not in ("PASS", "FAIL")
+            and not (current.get(_split_cell(cell)[1]) or {}).get("unreachable")
+        ]
+        reachable: list[str] = []
+        for cell in active:
+            metric = _split_cell(cell)[1]
+            if metric == "p95_ratio":
+                minimum = _minimum_blocks_for_finite_p95(policy["error_allocation"][cell])
+                if minimum is not None and minimum > caps["max_blocks_per_cell"]:
+                    current[metric] = {
+                        "status": "UNPROVEN",
+                        "unreachable": True,
+                        "reason": (
+                            f"upper p95 rank unreachable: ~{minimum} blocks needed at this "
+                            f"alpha share; cap {caps['max_blocks_per_cell']}"
+                        ),
+                        "looks": [],
+                        "spent_alpha": 0.0,
+                    }
+                    continue
+            reachable.append(cell)
+        active = reachable
+        if not active:
+            stop.setdefault(workload, "no reachable unresolved cell")
+            continue
+
+        per_run = _requests_per_run(workload)
+        inputs = [data[workload]] * per_run
+        cell_dependencies = _cell_dependencies(workload, policy)
+        collected = blocks.setdefault(workload, [])
+        while len(collected) < caps["max_blocks_per_cell"]:
+            reserve_requests = 2 * (1 + per_run)
+            reserve_starts = 2 * (2 + per_run)
+            reason = _budget_stop(budget, reserve_requests, reserve_starts)
+            if reason:
+                stop[workload] = reason
+                break
+            index = len(collected)
+            order = ["oneshot", "worker"] if index % 2 == 0 else ["worker", "oneshot"]
+            arms: dict[str, Any] = {}
+            aborted = None
+            for transport in order:
+                try:
+                    run = _run_bridge(
+                        work,
+                        ws,
+                        python,
+                        transport,
+                        inputs,
+                        warmup=1,
+                        concurrency=1,
+                        wrapper_log=wrapper_log,
+                        phase="sequential",
+                        workload=workload,
+                        trial=index,
+                        timeout=max(1.0, min(600.0, budget["deadline"] - time.monotonic())),
+                    )
+                    _verify_run(
+                        ws,
+                        run,
+                        inputs,
+                        lambda record, name=workload: _intended_action(name, record["renderer"]),
+                        cache=cache,
+                    )
+                except Exception as error:  # noqa: BLE001 - retained as a hard stop
+                    aborted = f"{transport}: {error}"
+                    break
+                records = [record for record in run["records"] if not record.get("warmup")]
+                arms[transport] = {
+                    "samples": [record["latencyMs"] for record in records],
+                    "requests": len(records),
+                    "warmup_requests": sum(1 for record in run["records"] if record.get("warmup")),
+                    "unchanged": sum(1 for record in records if not record.get("changed")),
+                    "failures": sum(1 for record in records if record.get("outcome") != "success"),
+                    "process_starts": run["process_starts"],
+                    "wall_s": run["wall_s"],
+                }
+                budget["used"]["requests"] += len(run["records"])
+                budget["used"]["process_starts"] += run["process_starts"]
+                budget["used"]["wall_seconds"] += run["wall_s"]
+            if aborted is not None:
+                failures.append(f"{workload}/{aborted}")
+                stop[workload] = "integrity failure retained; no retry"
+                break
+            collected.append(
+                {
+                    "block": index,
+                    "order": order,
+                    "arms": arms,
+                    "representative_ordinal": _representative(index, per_run),
+                }
+            )
+            budget["used"]["blocks"] += 1
+            parsed = _parse_blocks(collected)
+            still: list[str] = []
+            for cell in active:
+                metric = _split_cell(cell)[1]
+                decision = _cell_status(
+                    metric,
+                    parsed,
+                    policy["error_allocation"][cell],
+                    policy["baseline"],
+                    policy["candidate"],
+                )
+                decision["dependencies"] = cell_dependencies
+                current[metric] = decision
+                if decision["status"] not in ("PASS", "FAIL"):
+                    still.append(cell)
+            active = still
+            if not active:
+                stop[workload] = "all reachable cells resolved"
+                break
+        else:
+            stop[workload] = "per-cell block cap reached"
+
+    alpha_ledger = [
+        {"cell": f"{workload}/{metric}", "look": look["look"], "delta": look["delta"]}
+        for workload, metrics in sorted(cells.items())
+        for metric, entry in sorted(metrics.items())
+        for look in entry.get("looks") or []
+    ]
+    budget.pop("deadline", None)
+    return {
+        "blocks": blocks,
+        "cells": cells,
+        "reuse": reuse,
+        "stop": stop,
+        "failures": failures,
+        "alpha_ledger": alpha_ledger,
+        "budget": budget,
+    }
+
+
+def _run_legacy(*, pairs: int, only: str | None) -> tuple[dict[str, Any], int]:
+    """Explicit diagnostic override: the fixed-count matrix, no promotion."""
     python = sys.executable
     report: dict[str, Any] = {
         "kind": "worker-paired-benchmark",
         "schema_version": QUALIFICATION_SCHEMA_VERSION,
         "evidence_kind": "measured",
-        "note": "offline; no model request; latency measured through the real TS bridge",
-        "invocation": "uv run python benchmarks/worker_paired.py"
-        + (f" --pairs {pairs}" if not args.quick else " --quick"),
+        "diagnostic_only": True,
+        "note": (
+            "offline; no model request; latency measured through the real TS bridge; "
+            "fixed-count diagnostic override, no promotion authority"
+        ),
+        "invocation": f"uv run python benchmarks/worker_paired.py --pairs {pairs}",
         "versions": _versions(),
         "pairs": pairs,
         "workloads": {},
@@ -1870,11 +3324,9 @@ def main(argv: list[str] | None = None) -> int:
 
         cache: dict[str, bytes | None] = {}
         for name, text in data.items():
-            if args.only and name != args.only:
+            if only and name != only:
                 continue
-            # Near-limit and Unicode payloads are heavy per request; fewer
-            # repetitions keep the full 30-pair run feasible.
-            requests_per_run = {"near_limit": 3, "large_unicode": 10}.get(name, 20)
+            requests_per_run = _requests_per_run(name)
             burst_requests = 8 if name == "near_limit" else 40
             inputs = [text] * requests_per_run
             arms: dict[str, list[dict[str, Any]]] = {"oneshot": [], "worker": []}
@@ -1897,7 +3349,6 @@ def main(argv: list[str] | None = None) -> int:
                     _verify_run(ws, run, inputs, intended_for(name), cache=cache)
                     arms[transport].append(run)
             summary = {arm: _summarize(_merge(merged)) for arm, merged in arms.items()}
-            # Bursts: 8 concurrent requests per group.
             burst: dict[str, Any] = {}
             for transport in ("oneshot", "worker"):
                 burst_inputs = [text] * burst_requests
@@ -1935,7 +3386,6 @@ def main(argv: list[str] | None = None) -> int:
         report["context_tables"] = _context_tables(tmp, python)
         report["hook_runs"] = _hook_runs(work, ws, python, data, wrapper_log, cache)
 
-        # Sustained-run leak check: long warm worker run, RSS growth bounded.
         sustained_inputs = [data["verbose_test_failure"]] * 200
         leak = _run_bridge(
             work,
@@ -1965,12 +3415,211 @@ def main(argv: list[str] | None = None) -> int:
             "rss_growth_kb": leak["rss_growth_kb"],
         }
 
-    # Qualification: promotable defaults only with evidence; never enable here.
-    report["qualification"] = qualification(report, quick=args.quick)
+    report["qualification"] = qualification(report)
+    return report, verdict_exit_code(report["qualification"], quick=False)
 
-    text = _serialize_report(report)
-    print(text)
-    return verdict_exit_code(report["qualification"], quick=args.quick)
+
+def _text_summary(value: dict[str, Any]) -> str:
+    kind = value.get("kind")
+    if kind == "worker-paired-plan":
+        lines = [
+            "plan (no benchmark subprocess started)",
+            f"  affected cells: {len(value.get('affected_cells') or [])}",
+            f"  reusable evidence: {len(value.get('reusable_evidence') or [])}",
+            f"  invalidation records: {len(value.get('invalidated_evidence') or [])}",
+            f"  budgets: {json.dumps(value.get('budgets'), sort_keys=True)}",
+            "  deferred:",
+        ]
+        lines.extend(f"    - {item}" for item in value.get("deferred_work") or [])
+        return "\n".join(lines)
+    if kind == "worker-paired-smoke":
+        lines = [f"smoke: {value.get('workload')} (nonqualifying wiring check)"]
+        for name, summary in (value.get("arms") or {}).items():
+            lines.append(
+                f"  {name}: p50 {summary.get('p50_ms')} ms, p95 {summary.get('p95_ms')} ms, "
+                f"requests {summary.get('requests')}, fallback {summary.get('fallback_rate')}"
+            )
+        lines.append(f"  requests counted: {json.dumps(value.get('requests'), sort_keys=True)}")
+        lines.append(f"  process starts: {value.get('process_starts')}")
+        return "\n".join(lines)
+    performance = value.get("performance")
+    if isinstance(performance, dict):
+        lines = [
+            f"performance: {performance.get('status')} (policy {performance.get('policy_id')})"
+        ]
+        lines.extend(f"  - {reason}" for reason in (performance.get("reasons") or [])[:12])
+        return "\n".join(lines)
+    return _serialize_report(value)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("plan", "smoke", "qualify"), default=None)
+    parser.add_argument("--policy", default=None, help="validated policy JSON (plan/qualify)")
+    parser.add_argument("--workload", choices=REQUIRED_WORKLOADS, default=None)
+    parser.add_argument(
+        "--pairs",
+        type=int,
+        default=None,
+        help="explicit fixed-count diagnostic override; no promotion authority",
+    )
+    parser.add_argument("--quick", action="store_true", help="deprecated bounded smoke alias")
+    parser.add_argument("--resume", default=None, help="continue the same decision's ledger")
+    parser.add_argument("--reuse-from", default=None, help="prior evidence for reuse analysis")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--only", default=None, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    if args.pairs is not None and args.pairs < 1:
+        parser.error("--pairs must be a positive integer")
+    if args.quick and (args.pairs is not None or args.mode not in (None, "smoke")):
+        parser.error("--quick is a smoke alias; it conflicts with --pairs and other modes")
+    if args.only is not None and args.pairs is None:
+        parser.error("--only is only valid with the --pairs diagnostic mode")
+    if args.pairs is not None and args.mode is not None:
+        parser.error("--pairs is a separate diagnostic mode; do not combine it with --mode")
+    if args.policy is not None and args.mode not in (None, "plan", "qualify"):
+        parser.error("--policy is only valid for plan or qualify")
+    if args.workload is not None and not (args.mode == "smoke" or args.quick):
+        parser.error("--workload is only valid for smoke")
+    if args.resume is not None and args.mode != "qualify":
+        parser.error("--resume is only valid with --mode qualify")
+    if args.reuse_from is not None and args.mode not in (None, "plan", "qualify"):
+        parser.error("--reuse-from is only valid for plan or qualify")
+
+    if args.pairs is not None:
+        mode = "legacy"
+    elif args.quick:
+        mode = "smoke"
+        if args.workload is None:
+            args.workload = "short_pass"
+        print("--quick is deprecated; running a bounded smoke comparison", file=sys.stderr)
+    elif args.mode is not None:
+        mode = args.mode
+    else:
+        mode = "plan"
+    if mode == "smoke" and args.workload is None:
+        parser.error("--mode smoke requires --workload")
+
+    if mode == "plan":
+        policy, policy_problems = (None, ["no policy supplied (--policy)"])
+        if args.policy is not None:
+            policy, policy_problems = _policy_file(args.policy)
+        plan = _build_plan(
+            policy,
+            policy_problems,
+            _load_artifact(args.reuse_from),
+            args.reuse_from,
+            args.policy,
+        )
+        print(_serialize_report(plan) if args.json else _text_summary(plan))
+        return 0
+
+    bun = shutil.which("bun")
+    if bun is None:
+        print("bun is required for the bridge benchmark", file=sys.stderr)
+        return 2
+    python = sys.executable
+
+    if mode == "legacy":
+        report, code = _run_legacy(pairs=args.pairs, only=args.only)
+        print(_serialize_report(report) if args.json else _text_summary(report))
+        return code
+
+    with tempfile.TemporaryDirectory(prefix="terse-bench-") as raw_tmp:
+        tmp = Path(raw_tmp)
+        ws = tmp / "ws"
+        ws.mkdir()
+        (ws / "a.py").write_text("def f():\n    return 1\n")
+        work = tmp / "bridge"
+        (work / "bridge").mkdir(parents=True)
+        shutil.copy(REPO / "bridges" / "opencode" / "index.ts", work / "bridge" / "index.ts")
+        (work / "harness.ts").write_text(HARNESS)
+        wrapper_log = tmp / "starts.log"
+        data = workloads(ws)
+        cache: dict[str, bytes | None] = {}
+
+        if mode == "smoke":
+            smoke = _collect_smoke(work, ws, python, data, wrapper_log, cache, args.workload)
+            print(_serialize_report(smoke) if args.json else _text_summary(smoke))
+            return 0
+
+        policy, policy_problems = _policy_file(args.policy)
+        if policy is None:
+            unavailable = {
+                "kind": "worker-paired-evidence",
+                "schema_version": EVIDENCE_SCHEMA_VERSION,
+                "mode": "qualify",
+                "evidence_kind": "measured",
+                "status": "UNPROVEN",
+                "reasons": policy_problems,
+                "versions": _versions(),
+                "dependencies": _dependency_identity(None),
+                "blocks": {},
+                "cells": {},
+                "alpha_ledger": [],
+                "budget": {"declared": None, "used": None},
+            }
+            print(_serialize_report(unavailable) if args.json else _text_summary(unavailable))
+            return 1
+        controls = _environment_control_problems(policy)
+        if controls:
+            blocked = {
+                "kind": "worker-paired-evidence",
+                "schema_version": EVIDENCE_SCHEMA_VERSION,
+                "mode": "qualify",
+                "evidence_kind": "measured",
+                "status": "UNPROVEN",
+                "reasons": controls,
+                "versions": _versions(),
+                "dependencies": _dependency_identity(policy),
+                "blocks": {},
+                "cells": {},
+                "alpha_ledger": [],
+                "budget": {"declared": policy["cost_caps"], "used": None},
+            }
+            print(_serialize_report(blocked) if args.json else _text_summary(blocked))
+            return 1
+        resume = _load_artifact(args.resume)
+        if resume is not None and resume.get("decision_id") != _decision_id(policy):
+            print("resume evidence belongs to a different decision", file=sys.stderr)
+            return 2
+        if resume is not None:
+            stale = _dependency_problems(resume.get("dependencies"), policy)
+            if stale:
+                print(
+                    "resume evidence is stale: " + "; ".join(stale),
+                    file=sys.stderr,
+                )
+                return 2
+        collected = _collect_sequential(
+            work,
+            ws,
+            python,
+            data,
+            wrapper_log,
+            cache,
+            policy,
+            _load_artifact(args.reuse_from),
+            resume,
+        )
+    evidence: dict[str, Any] = {
+        "kind": "worker-paired-evidence",
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        "mode": "qualify",
+        "evidence_kind": "measured",
+        "decision_id": _decision_id(policy),
+        "policy": policy,
+        "policy_sha256": policy_digest(policy),
+        "versions": _versions(),
+        "dependencies": _dependency_identity(policy),
+        "input_bytes": {name: len(text.encode()) for name, text in data.items()},
+        **collected,
+    }
+    evidence["qualification"] = qualification(evidence, policy=policy)
+    print(_serialize_report(evidence) if args.json else _text_summary(evidence))
+    performance = evidence["qualification"].get("performance") or {}
+    return 0 if performance.get("status") == "PASS" else 1
 
 
 if __name__ == "__main__":

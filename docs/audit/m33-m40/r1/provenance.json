@@ -1,6 +1,6 @@
 {
  "baseline_sha": "8b984ba5b0a465e9e61fbe1f8e624d813c2c4f38",
- "candidate_tree_digest": "c78aca867b29fd769a1f1f431878930e9dfe1cfb72c66905b1f10a387b806a54",
+ "candidate_tree_digest": "570cf7c25f3f86306f8c612b87b492389fed7cc46576ed0a6e68f3415009af17",
  "configuration": "offline-linux-x86_64-python3.12",
  "environment": "Linux-x86_64; Python 3.12.16; Node v26.13.1; Bun 1.4.5",
  "generator": "docs/audit/m33-m40/tools/build_package.py",

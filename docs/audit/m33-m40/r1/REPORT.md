@@ -1,9 +1,10 @@
 # R1 report: M33-M40 correction round
 
-> **Status:** the final 30-pair measurement was interrupted, so the C6 numbers
-> below are from the last completed run on an earlier tree revision. The R1
-> package is not final until that measurement is regenerated and the package is
-> rebuilt.
+> **Status:** the benchmark addendum is applied. There is no universal pair
+> count: performance is decided by a sequential policy with a declared error
+> budget and stopping rule. Under the R1 allocation the p95 upper rank is
+> unreachable within the declared budget, so C6 is **UNPROVEN** and no
+> performance PASS is claimed. No default is promoted.
 
 ## 1. Decision and identity
 
@@ -23,7 +24,9 @@
   savings, and platforms other than the measured one. C7 stays UNPROVEN.
 - **Acceptance limits:** warm p50 must improve per workload, p95 ratio at most
   1.25, fallback increase at most 0.05, sustained run of 200 requests, at most
-  two process starts and at most 30,000 KiB RSS growth.
+  two process starts and at most 30,000 KiB RSS growth. These are product
+  limits; they do not determine a sample count. The sample path is sequential
+  with `alpha/(k*(k+1))` spending and explicit cost caps.
 - **Input manifest identity:** `r1/inventory.json` (frozen by
   `r1/inventory.sha256`), `r1/obligations.jsonl`, `r1/supplemental.jsonl`.
 
@@ -36,42 +39,60 @@
 | C3 | Visible source correctness | forged or unbound omission accepted | ordered binding against the original lines | `R1-SRC-*`, `SRC-*` | PASS (offline) |
 | C4 | Qualification rejects malformed evidence | stale or relabelled provenance accepted | one-field mutations against a trusted context | `R1-PRV-*`, `QAL-*` | PASS (offline) |
 | C5 | Audit trail integrity | decision promoted over missing or invalid evidence | independent checker and mutation harness | `R1-DEC-*`, `R1-MAP-*`, `AUD-*`, `SUP-D03-*` | PASS (offline) |
-| C6 | Performance thresholds | a threshold is averaged away | 30 matched pairs, independent arithmetic | `AUD-D14-*` | PASS (offline) |
+| C6 | Performance thresholds | a fixed count or point summary is promoted | sequential DKW/Hoeffding intervals, independently recomputed from raw blocks | `AUD-D14-*`, `R1-BEN-*` | **UNPROVEN** (p95 rank unreachable within budget; no run started) |
 | C7 | Live readiness and provider cost | unproven live behaviour claimed | no authorized live run exists | none | **UNPROVEN** |
 
-### C6 measured performance (30 matched pairs, alternating arms)
+### C6 performance policy (no fixed count)
 
-Milliseconds; warm means after one warm-up request. Sequential requests per
-arm are 570 (270 for `large_unicode`, 60 for `near_limit`).
+The benchmark addendum supersedes the 30-pair requirement.
+`benchmarks/worker_paired.py` now has `--mode plan|smoke|qualify`: a bare
+invocation only plans, smoke runs one explicit workload as a nonqualifying
+wiring check, and qualification requires an explicit policy and an available
+budget. The R1 policy is `r1/benchmark-policy.json`, documented in
+`r1/BENCHMARK_POLICY.md`.
 
-| Workload | Cold one-shot/worker | Warm p50 one-shot → worker | Warm p95 one-shot → worker |
-|---|---|---|---|
-| `large_unicode` | 448.12 / 540.58 | 437.05 → 32.72 | 744.87 → 79.82 |
-| `near_limit` (~3.5 MiB) | 1364.59 / 1665.64 | 1419.61 → 1150.28 | 1875.09 → 1710.06 |
-| `nested_data` | 292.63 / 327.14 | 261.10 → 14.92 | 356.81 → 30.30 |
-| `precision_json` | 288.25 / 330.82 | 278.11 → 4.46 | 352.37 → 9.07 |
-| `repetitive_rows` | 285.17 / 343.47 | 275.43 → 6.45 | 355.76 → 11.47 |
-| `short_pass` | 297.12 / 326.16 | 273.36 → 0.84 | 362.96 → 2.66 |
-| `source_snippet` | 267.32 / 303.93 | 245.93 → 6.56 | 303.09 → 9.75 |
-| `verbose_test_failure` | 288.98 / 332.16 | 277.52 → 17.32 | 350.02 → 35.04 |
+- **Method:** every matched block is one look; look `k` spends
+  `share/(k*(k+1))`. Latency uses a DKW CDF band at the required quantile with
+  one predeclared representative request per independent block; fallback uses
+  bounded block differences and a Hoeffding radius. A metric PASSes only when
+  the whole interval satisfies its limit, FAILs only when the whole interval
+  violates it, and otherwise stays UNPROVEN.
+- **R1 allocation:** family-wise `0.05`, split equally over 24 required cells.
+- **Stop before spending:** the p95 upper bound is finite only while
+  `epsilon < 0.05`; at this allocation that needs about `4,761` blocks per
+  cell, above the `120`-block cap. No p95 run is started and C6 stays
+  UNPROVEN.
+- **Plan artifact:** `r1/evidence/benchmark-plan.json` lists changed paths,
+  affected claims and cells, reusable evidence, invalidation reasons, expected
+  upper costs, budgets and deferred work. It starts no benchmark subprocess.
+- **Smoke artifact:** `r1/evidence/benchmark-smoke.json` is one `short_pass`
+  comparison of both transports (`2` measured requests, `0` warmups),
+  explicitly nonqualifying. It is a wiring check, not a performance claim.
+- **Sustained exposure:** the 200-request run remains a distinct resource
+  contract; it was not run because it was not affordable in this round, so its
+  obligations stay UNPROVEN.
+- The previous fixed-count numbers are not evidence under this policy and are
+  not reproduced here. The archived M25-M32 report remains an exact historical
+  replay only.
 
-- Warm p50 improves on all eight workloads. Worst p95 ratio is `near_limit`
-  at `0.912x` (limit `1.25x`). Fallback increase is `0` everywhere.
-- Mixed orders (one 9 MiB payload): `oneshot:big-first` p50/p95
-  `899.14/2559.66`, `oneshot:big-last` `847.71/2352.80`, `worker:big-first`
-  `563.18/624.27`, `worker:big-last` `637.10/688.80`; probe `1/1` in every
-  scenario, oversized payload unchanged, worker restarts `0`.
-- Sustained run: 200 requests, 1 process start, p50 `40.72`, p95 `66.54`,
-  peak RSS growth `1,340 KiB` (limit `30,000`).
-- Typed maps through the real bridge: `nested_data` `16,131 → 9,509` bytes and
-  `precision_json` `8,388 → 4,413` bytes for the adaptive arm; the other six
-  workloads are byte-identical between arms. Per-request exact recovery and
-  visible meaning are verified for every arm.
-- Token figures are explicit `bytes/4` estimates; no tokenizer is bundled.
+A fixed pair count, including 30, cannot authorize qualification. Both FAIL
+and UNPROVEN block promotion. C6 and C7 are UNPROVEN, so every configuration
+decision keeps `promotion_allowed: false` and `defaults_changed: false`.
 
-Both FAIL and UNPROVEN block promotion. C7 is UNPROVEN, so every
-configuration decision keeps `promotion_allowed: false` and
-`defaults_changed: false`.
+### Cost ledger (planned, measured, reused, skipped, unresolved)
+
+| Path | Requests | Process starts | Wall | Provenance |
+|---|---|---|---|---|
+| Plan mode | 0 | 0 | not timed | no benchmark subprocess (`benchmark_subprocesses_started: 0`) |
+| Smoke, `short_pass` | 2 measured, 0 warmup | 2 | 1.24 s | measured on this tree (`benchmark-smoke.json`) |
+| Reused sequential evidence | 0 | 0 | 0 | no prior v3 evidence artifact |
+| Qualification campaign | 0 | 0 | 0 | p95 upper rank unreachable; not started |
+| Sustained exposure | 0 | 0 | 0 | not affordable; remains UNPROVEN |
+| Archived fixed-count path | 7,962 | 4,526 | ~1,666 s | `docs/audit/m25-m32/results/worker_paired-30pairs.json` |
+
+The archived path covered eight workloads, bursts and a sustained run at a
+different revision; the smoke covers one workload and one request per arm.
+They are not comparable as a runtime speedup.
 
 ## 3. Findings, root causes and repairs
 
@@ -182,6 +203,35 @@ configuration decision keeps `promotion_allowed: false` and
   outside R1; the checker enforces the domain rule but cannot re-audit that
   subsystem.
 
+### Benchmark addendum | Sequential performance policy
+
+- **Superseded:** the mandatory 30-pair minimum had no documented
+  calibration. It is removed from development, regression, CI and release
+  qualification, together with automatic quick-plus-full runs.
+- **Repair:** a validated policy declares the decision owner, supported
+  cells, baseline and candidate, estimands, inherited limits, family error,
+  per-cell allocation, method, assumptions, looks, environment controls, cost
+  caps and invalidation keys. Missing risk or resource choices are rejected,
+  never filled silently. Evidence carries raw matched blocks, an alpha ledger,
+  budget accounting and per-cell dependency identities. Reuse requires a
+  prior PASS with every declared dependency unchanged.
+- **CLI:** bare invocation and `--mode plan` start no benchmark subprocess;
+  `--mode smoke --workload NAME` is one nonqualifying comparison with its true
+  request count; `--mode qualify --policy FILE` is the only release path and
+  stops on resolved cells, caps or the monotonic deadline. `--pairs N` is a
+  positive-integer diagnostic override with no promotion authority; `--quick`
+  is a deprecated smoke alias; conflicting arguments are rejected.
+- **R1 outcome:** p95 needs about 4,761 blocks at the R1 allocation, above the
+  120-block cap, so no campaign is started and C6 is UNPROVEN. This is a
+  precise stop reason, not a refusal to implement the method.
+- **Regression tests:** `tests/test_benchmark_policy.py` (37 tests), with the
+  rebinding of `tests/test_benchmark_qualification.py` and
+  `tests/test_r1_provenance.py` to the versioned evidence path. Historical
+  replay of the archived 30-pair report is unchanged.
+- **Residual risk:** the DKW design is conservative and may stay UNPROVEN
+  often; a different validated method would require an explicit decision,
+  documented coverage assumptions and independent tests before sampling.
+
 ## 4. Controls and mutations
 
 | Control or mutation | Intended rejection | Observed reason | Final verdict |
@@ -200,6 +250,10 @@ configuration decision keeps `promotion_allowed: false` and
 | Fabricated PASS, removed case, duplicate/swapped evidence | evaluator weakness | checker reasons | rejected |
 | Stale artifact hash, contradictory verdicts, dangling dependency | stale or inconsistent evidence | checker reasons | rejected |
 | Transitive invalidation, missing supplemental | propagation / coverage | checker reasons | rejected |
+| Fixed 30-pair report alone | no promotion authority | `no promotion authority` | rejected |
+| Sequential summary falsified | recomputation from raw blocks | `does not match raw evidence` | rejected |
+| Open p95 tail or zero denominator | no false precision | `open or invalid bound` | UNPROVEN, not PASS |
+| Budget exceeded or not reconciled | bounded execution | `exceeds cap`, `do not match raw blocks` | rejected |
 
 The full harness result is `r1/evidence/checker-mutations.json`; it exits
 nonzero if any mutation is accepted.
@@ -209,12 +263,15 @@ nonzero if any mutation is accepted.
 Commands, artifacts and exit codes are recorded in `r1/evidence/commands.jsonl`
 and reproduced by `docs/audit/m33-m40/replay.sh`: baseline mode runs only in a
 pristine `8b984ba` worktree, prefix mode replays the pre-fix control at
-`b96aa1a`, and candidate mode runs only in the repaired tree. The delivered R1
-package contains 105 obligations, 114 cases, 138 evidence records, 7 claims
-and 4 configuration decisions. The independent checker accepts it, and the
-mutation harness rejects all 24 mutations for their intended reasons
-(`r1/evidence/checker-mutations.json`). All mandatory gates are listed in that
-script; no aggregate test count discharges an individual obligation.
+`b96aa1a`, and candidate mode runs only in the repaired tree. Performance
+replay is the plan (no benchmark subprocess) plus one explicit smoke
+comparison; qualification is never automatic. The delivered R1 package
+contains 105 obligations, 127 cases, 163 evidence records, 7 claims and 4
+configuration decisions. The independent checker accepts it, and the mutation
+harness rejects all 24 mutations for their intended reasons
+(`r1/evidence/checker-mutations.json`, rerun on the final package with
+identical results). All mandatory gates are listed in that script; no
+aggregate test count discharges an individual obligation.
 
 ## 6. Independence and limitations
 
@@ -228,9 +285,10 @@ script; no aggregate test count discharges an individual obligation.
 
 ## 7. Per-claim verdicts
 
-C1-C6: **qualified for the named offline scope only**, with the performance
-and provenance limits recorded above. C7: **insufficient evidence
-(UNPROVEN)**. Consequently all four configuration decisions are PASS only for
-their offline scope and none is promotable. Reopening triggers: any change to
-the measured code, oracle, fixture, environment or uncertainty bound, or any
-new counterexample.
+C1-C5: **qualified for the named offline scope only**, with the provenance
+limits recorded above. C6: **UNPROVEN** under the sequential policy (no
+performance PASS; p95 upper rank unreachable within the declared budget).
+C7: **UNPROVEN**. Consequently all four configuration decisions are UNPROVEN
+and none is promotable. Reopening triggers: any change to the measured code,
+oracle, fixture, environment, policy or uncertainty bound, or any new
+counterexample.

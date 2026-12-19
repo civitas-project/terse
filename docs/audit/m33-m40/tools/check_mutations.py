@@ -98,7 +98,7 @@ def dangling_dependency(pkg: Path) -> None:
 
 
 def transitive_invalidation(pkg: Path) -> None:
-    artifact = pkg / "evidence/benchmark-30pairs.json"
+    artifact = pkg / "evidence/benchmark-plan.json"
     artifact.write_text(artifact.read_text() + "\n")
 
 
@@ -218,7 +218,7 @@ CASES: list[tuple[str, Callable[[Path], None], tuple[str, ...]]] = [
     ("stale_artifact_hash", stale_artifact_hash, ("stale artifact hash",)),
     ("contradictory_verdicts", contradictory_verdicts, ("contradictory verdicts",)),
     ("dangling_dependency", dangling_dependency, ("dangling dependency",)),
-    ("transitive_invalidation", transitive_invalidation, ("fabricated PASS over invalid",)),
+    ("transitive_invalidation", transitive_invalidation, ("is invalidated",)),
     ("missing_supplemental", missing_supplemental, ("missing mandatory case",)),
     ("decision_missing", decision_missing, ("missing decision",)),
     ("decision_extra", decision_extra, ("unknown or malformed configuration",)),

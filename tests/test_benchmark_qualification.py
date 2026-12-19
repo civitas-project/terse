@@ -119,10 +119,20 @@ def _report() -> dict[str, Any]:
     sustained = _summary(requests=200, p50=16.0, p95=25.0)
     sustained.update({"process_starts": 1, "rss_growth_kb": 100, "peak_rss_kb": 50_000})
     return {
-        "kind": "worker-paired-benchmark",
-        "schema_version": BENCH.QUALIFICATION_SCHEMA_VERSION,
+        "kind": "worker-paired-evidence",
+        "schema_version": BENCH.EVIDENCE_SCHEMA_VERSION,
+        "mode": "qualify",
         "evidence_kind": "measured",
+        # Descriptive only: a pair count is never a qualification criterion.
         "pairs": pairs,
+        "blocks": {},
+        "cells": {},
+        "alpha_ledger": [],
+        "budget": {
+            "declared": {},
+            "used": {"blocks": 0, "requests": 0, "process_starts": 0, "wall_seconds": 0.0},
+        },
+        "dependencies": BENCH._dependency_identity(None),
         "workloads": workloads,
         "renderer_paired": renderer_paired,
         "renderer_matrix": renderer_matrix,
@@ -283,7 +293,11 @@ def test_p95_boundary_is_inclusive_then_blocks() -> None:
     assert _reasons(at_limit) == []
     over_limit = copy.deepcopy(at_limit)
     over_limit["workloads"]["nested_data"]["sequential"]["worker"]["p95_ms"] = 25.0001
-    assert any("warm p95 above 1.25x" in r for r in _reasons(over_limit))
+    # A point summary is descriptive: only the sequential interval decides.
+    assert _reasons(over_limit) == []
+    assert BENCH._verdict("p95_ratio", 1.0, 1.25)["status"] == "PASS"
+    assert BENCH._verdict("p95_ratio", 1.2501, 1.4)["status"] == "FAIL"
+    assert BENCH._verdict("p95_ratio", 1.0, 1.2501)["status"] == "UNPROVEN"
 
 
 def test_fallback_boundary_is_inclusive_then_blocks() -> None:
@@ -293,7 +307,10 @@ def test_fallback_boundary_is_inclusive_then_blocks() -> None:
     assert _reasons(at_limit) == []
     over_limit = copy.deepcopy(at_limit)
     over_limit["workloads"]["nested_data"]["sequential"]["worker"]["fallback_rate"] = 0.1501
-    assert any("fallback rate increase" in r for r in _reasons(over_limit))
+    assert _reasons(over_limit) == []
+    assert BENCH._verdict("fallback_delta", 0.0, 0.05)["status"] == "PASS"
+    assert BENCH._verdict("fallback_delta", 0.0501, 0.2)["status"] == "FAIL"
+    assert BENCH._verdict("fallback_delta", 0.0, 0.0501)["status"] == "UNPROVEN"
 
 
 def test_sustained_run_boundaries() -> None:
@@ -307,11 +324,14 @@ def test_sustained_run_boundaries() -> None:
     assert any("RSS grew" in r for r in reasons)
 
 
-def test_no_warm_latency_improvement_blocks() -> None:
+def test_point_summaries_cannot_authorize_performance() -> None:
     report = _report()
     for entry in report["workloads"].values():
         entry["sequential"]["worker"]["p50_ms"] = entry["sequential"]["oneshot"]["p50_ms"]
-    assert any("no warm p50 latency improvement" in r for r in _reasons(report))
+    result = _qualification(report)
+    assert result["reasons"] == []
+    assert result["performance"]["status"] == "UNPROVEN"
+    assert any("policy not supplied" in reason for reason in result["performance"]["reasons"])
 
 
 def test_renderer_exact_recovery_failure_blocks() -> None:

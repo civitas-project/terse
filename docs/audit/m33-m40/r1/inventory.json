@@ -535,6 +535,71 @@
    "id": "R1-MAP-03",
    "domain": "D10",
    "expect": "a mapping over invalidated evidence is rejected"
+  },
+  {
+   "id": "R1-BEN-01",
+   "domain": "D14",
+   "expect": "bare invocation plans without starting a benchmark subprocess"
+  },
+  {
+   "id": "R1-BEN-02",
+   "domain": "D14",
+   "expect": "smoke is explicitly nonqualifying and counts its true requests"
+  },
+  {
+   "id": "R1-BEN-03",
+   "domain": "D14",
+   "expect": "a missing or malformed policy stops before sampling"
+  },
+  {
+   "id": "R1-BEN-04",
+   "domain": "D14",
+   "expect": "a strong improvement is a valid early PASS"
+  },
+  {
+   "id": "R1-BEN-05",
+   "domain": "D14",
+   "expect": "a fixed pair count alone cannot authorize qualification"
+  },
+  {
+   "id": "R1-BEN-06",
+   "domain": "D14",
+   "expect": "duplicate or malformed blocks are rejected with specific reasons"
+  },
+  {
+   "id": "R1-BEN-07",
+   "domain": "D14",
+   "expect": "a resumed decision continues its alpha ledger without double counting"
+  },
+  {
+   "id": "R1-BEN-08",
+   "domain": "D14",
+   "expect": "an open tail or zero denominator yields no false precision"
+  },
+  {
+   "id": "R1-BEN-09",
+   "domain": "D14",
+   "expect": "changed dependencies invalidate reuse with a dependency trace"
+  },
+  {
+   "id": "R1-BEN-10",
+   "domain": "D14",
+   "expect": "a falsified summary is rejected from the raw evidence"
+  },
+  {
+   "id": "R1-BEN-11",
+   "domain": "D14",
+   "expect": "the archived historical report still replays only in its frozen scope"
+  },
+  {
+   "id": "R1-BEN-12",
+   "domain": "D14",
+   "expect": "the DKW band matches an independent reference calculation"
+  },
+  {
+   "id": "R1-BEN-13",
+   "domain": "D14",
+   "expect": "the real smoke run is explicitly nonqualifying and counts its requests"
   }
  ]
 }

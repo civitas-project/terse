@@ -32,6 +32,16 @@ def _report() -> dict[str, Any]:
     return FIXTURE._report()
 
 
+def _legacy_report() -> dict[str, Any]:
+    """Schema-2 shape: historical replay only ever concerns legacy reports."""
+    report = FIXTURE._report()
+    report["kind"] = "worker-paired-benchmark"
+    report["schema_version"] = BENCH.QUALIFICATION_SCHEMA_VERSION
+    for key in ("mode", "blocks", "cells", "alpha_ledger", "budget"):
+        report.pop(key, None)
+    return report
+
+
 def _reasons(report: dict[str, Any]) -> list[str]:
     return BENCH.qualification(report)["reasons"]
 
@@ -97,10 +107,14 @@ def test_qualification_has_no_optional_digest_bypass() -> None:
     report = _report()
     report["versions"]["terse_head"] = HISTORICAL
     assert BENCH.qualification(report, expected_digest=report["versions"]["diff_digest"])["reasons"]
+    # `policy` is an independently sourced input, never read from the report:
+    # omitting it can only produce UNPROVEN, never a performance PASS.
+    assert parameters["policy"].default is None
+    assert BENCH._sequential_performance({}, None)["status"] == "UNPROVEN"
     assert all(
         parameter.default is inspect.Parameter.empty
         for name, parameter in parameters.items()
-        if name not in ("quick", "expected_digest")
+        if name not in ("quick", "expected_digest", "policy")
     )
 
 
@@ -129,7 +143,7 @@ def test_untracked_source_content_is_part_of_the_identity(tmp_path: Path, monkey
 
 
 def test_historical_replay_is_separate_from_fresh_qualification() -> None:
-    report = _report()
+    report = _legacy_report()
     manifest = dict(report["versions"])
     manifest.update(
         fixture_id="m25-m32-frozen-001",
@@ -146,7 +160,7 @@ def test_historical_replay_is_separate_from_fresh_qualification() -> None:
 
 
 def test_historical_replay_requires_a_fixture_identity() -> None:
-    report = _report()
+    report = _legacy_report()
     refused = BENCH.replay_qualification(report, dict(report["versions"]))
     assert refused["configurations"] == {}
     assert any("fixture_id" in reason for reason in refused["reasons"])

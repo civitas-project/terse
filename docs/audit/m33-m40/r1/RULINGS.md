@@ -42,11 +42,11 @@ Each ruling records what was decided, why, and what it costs if wrong.
    delivered package would reference a stale mutation artifact, which the
    checker's artifact hash would reject.
 
-6. **One 30-pair measurement on the final tree.** Performance evidence comes
-   from a single run after the last source edit. `replay.sh` still contains the
-   command for an independent rerun. Cost if wrong: the measured percentiles
-   are one sample; p50/p95 and the uncertainty statement are reported as such,
-   and no bootstrap confidence interval is claimed.
+6. **Superseded by the benchmark addendum: no fixed count.** The 30-pair
+   minimum had no documented calibration. Performance is now decided by a
+   validated sequential policy, or stays UNPROVEN. The archived report stays an
+   exact historical replay only. Cost if wrong: a conservative policy can leave
+   a real improvement UNPROVEN; it can never promote a regression.
 
 7. **R1-MAP evidence is the mutation harness exit.** The three mapping cases
    bind to `checker-mutations.json` selectors, which the harness writes only
@@ -62,3 +62,29 @@ Each ruling records what was decided, why, and what it costs if wrong.
    includes `bridges`. The measurement was repeated after this change. Cost if
    wrong: nothing weaker than before; the digest is stricter, and a run is
    invalidated by any edit in scope.
+
+9. **Equal alpha allocation across 24 cells.** The R1 policy splits a declared
+   family-wise `0.05` equally. No cell is prioritized, so an equal split avoids
+   inventing a ranking; it is an allocation, not a calibrated optimum. Cost if
+   wrong: a cell that deserved more alpha stays UNPROVEN longer, never above
+   the family budget.
+
+10. **p95 declared unreachable before sampling.** A finite DKW upper p95 bound
+    needs `epsilon < 0.05`, which is about 4,761 blocks at the R1 share, above
+    the 120-block cap. No run is started for it and C6 is UNPROVEN. Cost if
+    wrong: a feasible p95 would be missed; the feasibility calculation is a
+    direct fixed point of the documented formula, and the cap is an explicit
+    operator budget, not a statistical claim.
+
+11. **Legacy fixed-count runs keep working but never promote.** `--pairs N`
+    remains for diagnosis and `--quick` is a deprecated smoke alias. A report
+    from that path carries `diagnostic_only` and is refused by qualification
+    unless it is the exact registered historical fixture. Cost if wrong: a
+    diagnostic report could look like a qualification to a reader who ignores
+    its verdict; the CLI exit code and the claim status both say otherwise.
+
+12. **Policy is an independent input, never a report field.** Qualification
+    takes the policy from the caller; omitting it yields UNPROVEN performance,
+    never a PASS. The report carries a copy only for identity checks. Cost if
+    wrong: a caller could pass a weaker policy, which is visible in the policy
+    digest and the alpha ledger rather than hidden in the report.

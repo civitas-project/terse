@@ -1,0 +1,6 @@
+{"artifact": "evidence/pytest-benchmark-policy.log", "command": "uv run --locked pytest -vv tests/test_benchmark_policy.py tests/test_benchmark_qualification.py tests/test_qualification_contract.py", "exit": 0, "id": "benchmark-policy-tests"}
+{"artifact": "evidence/benchmark-plan.json", "command": "uv run --locked python benchmarks/worker_paired.py --mode plan --policy docs/audit/m33-m40/r1/benchmark-policy.json --json", "exit": 0, "id": "worker-plan"}
+{"artifact": "evidence/benchmark-smoke.json", "command": "uv run --locked python benchmarks/worker_paired.py --mode smoke --workload short_pass --json", "exit": 0, "id": "worker-smoke"}
+{"artifact": "evidence/verify-candidate.jsonl", "command": "uv run --locked python /tmp/opencode/m33-m40-r1/previous/verify.py --candidate", "exit": 0, "id": "verify-candidate"}
+{"artifact": "evidence/checker-mutations.json", "command": "uv run --locked python docs/audit/m33-m40/tools/check_mutations.py", "exit": 0, "id": "audit-mutations"}
+{"artifact": null, "command": "uv run --locked python docs/audit/m33-m40/tools/check_audit.py --root docs/audit/m33-m40/r1", "exit": 0, "id": "audit-check"}

@@ -40,7 +40,7 @@ DOMAIN = {
     "D11": ("offline budget fixtures", "resource limits"),
     "D12": ("synthetic workspaces only", "privacy and authority isolation"),
     "D13": ("local Bun/Node bridge", "compatibility"),
-    "D14": ("30 matched pairs on one Linux host", "performance"),
+    "D14": ("sequential benchmark policy on one Linux host", "performance"),
     "D15": ("clean temporary virtual environment", "delivery"),
 }
 
@@ -81,7 +81,8 @@ SOURCE = "evidence/pytest-source.log"
 QUALIFICATION = "evidence/pytest-qualification.log"
 AUDIT = "evidence/pytest-audit.log"
 VERIFY = "evidence/verify-candidate.jsonl"
-BENCHMARK = "evidence/benchmark-30pairs.json"
+BENCHMARK = "evidence/benchmark-plan.json"
+SMOKE = "evidence/benchmark-smoke.json"
 PROOF = "evidence/supplemental.json"
 
 PYTEST_COMMANDS = {
@@ -321,42 +322,53 @@ ev(
     command="uv run python docs/audit/m33-m40/tools/prove_supplemental.py",
 )
 
-# Performance cases bound to the measured report
-for case, selector, spec in [
+# Performance cases bound to the sequential policy plan. The plan collects no
+# measurement, so every cell is UNPROVEN: valid evidence of an unresolved
+# claim, never a PASS. The p95 reason is the pre-spend feasibility result.
+for case, selector, reason in [
     (
         "AUD-D14-01",
-        "workloads.short_pass.sequential.worker.p50_ms",
-        {"op": "lt_other", "other": "workloads.short_pass.sequential.oneshot.p50_ms"},
+        "performance.cells.p50_delta.status",
+        "no sequential p50 evidence was collected; a point summary cannot authorize it",
     ),
     (
         "AUD-D14-02",
-        "workloads.near_limit.sequential.worker.p95_ms",
-        {
-            "op": "le_other",
-            "other": "workloads.near_limit.sequential.oneshot.p95_ms",
-            "factor": 1.25,
-        },
+        "performance.cells.p95_ratio.status",
+        "upper p95 rank is unreachable at the R1 alpha allocation and block cap",
     ),
     (
         "AUD-D14-03",
-        "workloads.near_limit.sequential.worker.fallback_rate",
-        {
-            "op": "le_add",
-            "other": "workloads.near_limit.sequential.oneshot.fallback_rate",
-            "add": 0.05,
-        },
+        "performance.cells.fallback_delta.status",
+        "no sequential fallback evidence was collected within the R1 budget",
     ),
-    ("AUD-D14-04", "sustained_run.requests", {"op": "ge", "value": 200}),
-    ("AUD-D14-05", "sustained_run.process_starts", {"op": "le", "value": 2}),
-    ("AUD-D14-06", "sustained_run.rss_growth_kb", {"op": "le", "value": 30000}),
+    (
+        "AUD-D14-04",
+        "performance.cells.sustained_run.status",
+        "the 200-request sustained exposure was not run: it is only run when invalidated and affordable",
+    ),
+    (
+        "AUD-D14-05",
+        "performance.cells.sustained_run.status",
+        "process-start bound is part of the unmeasured sustained exposure",
+    ),
+    (
+        "AUD-D14-06",
+        "performance.cells.sustained_run.status",
+        "RSS-growth bound is part of the unmeasured sustained exposure",
+    ),
 ]:
     ev(
         case,
         kind="json-compare",
         artifact=BENCHMARK,
         selector=selector,
-        compare=spec,
-        command="uv run python benchmarks/worker_paired.py --pairs 30 --json",
+        compare={"op": "eq", "value": "UNPROVEN"},
+        verdict="UNPROVEN",
+        reason=reason,
+        command=(
+            "uv run python benchmarks/worker_paired.py --mode plan --policy "
+            "docs/audit/m33-m40/r1/benchmark-policy.json --json"
+        ),
     )
 
 
@@ -758,9 +770,159 @@ for case, key, expect in [
         command="uv run python docs/audit/m33-m40/tools/check_mutations.py",
     )
 
+# Benchmark addendum: sequential policy, bounded cost and stop reasons.
+R1_BENCH_LOG = "evidence/pytest-benchmark-policy.log"
+R1_BENCH_CMD = (
+    "uv run pytest -vv tests/test_benchmark_policy.py "
+    "tests/test_benchmark_qualification.py tests/test_qualification_contract.py"
+)
+for case, expect, node in [
+    (
+        "R1-BEN-01",
+        "bare invocation plans without starting a benchmark subprocess",
+        "test_bare_invocation_plans_without_a_benchmark_subprocess",
+    ),
+    (
+        "R1-BEN-02",
+        "smoke is explicitly nonqualifying and counts its true requests",
+        "test_smoke_is_explicitly_nonqualifying_and_counts_cost",
+    ),
+    (
+        "R1-BEN-03",
+        "a missing or malformed policy stops before sampling",
+        "test_qualify_without_policy_is_explicitly_unproven",
+    ),
+    (
+        "R1-BEN-04",
+        "a strong improvement is a valid early PASS",
+        "test_strong_improvement_passes_early",
+    ),
+    (
+        "R1-BEN-05",
+        "a fixed pair count alone cannot authorize qualification",
+        "test_legacy_pair_count_is_gone_from_policy",
+    ),
+    (
+        "R1-BEN-06",
+        "duplicate or malformed blocks are rejected with specific reasons",
+        "test_duplicate_block_ids_are_rejected",
+    ),
+    (
+        "R1-BEN-07",
+        "a resumed decision continues its alpha ledger without double counting",
+        "test_resume_continues_the_alpha_ledger",
+    ),
+    (
+        "R1-BEN-08",
+        "an open tail or zero denominator yields no false precision",
+        "test_open_tail_is_not_clipped_to_the_maximum",
+    ),
+    (
+        "R1-BEN-09",
+        "changed dependencies invalidate reuse with a dependency trace",
+        "test_reuse_requires_unchanged_dependencies",
+    ),
+    (
+        "R1-BEN-10",
+        "a falsified summary is rejected from the raw evidence",
+        "test_falsified_summary_is_rejected_from_raw_evidence",
+    ),
+    (
+        "R1-BEN-11",
+        "the archived historical report still replays only in its frozen scope",
+        "tests/test_qualification_contract.py::test_historical_combined_control_still_qualifies_in_scope",
+    ),
+    (
+        "R1-BEN-12",
+        "the DKW band matches an independent reference calculation",
+        "test_dkw_matches_an_independent_reference_calculation",
+    ),
+]:
+    selector = node if node.startswith("tests/") else f"tests/test_benchmark_policy.py::{node}"
+    r1(case, "D14", expect, R1_BENCH_LOG, selector, R1_BENCH_CMD)
+for case, node, reuse in [
+    (
+        "R1-BEN-03",
+        "test_malformed_policy_stops_before_sampling",
+        "same no-unauthorized-work rule for a syntactically invalid policy",
+    ),
+    (
+        "R1-BEN-04",
+        "test_strong_regression_fails",
+        "same interval arithmetic, opposite direction: a regression FAILs",
+    ),
+    (
+        "R1-BEN-04",
+        "test_overlapping_bounds_stay_unproven",
+        "same interval arithmetic when the interval contains the limit",
+    ),
+    (
+        "R1-BEN-05",
+        "test_fixed_count_diagnostic_cannot_qualify",
+        "a 30-pair diagnostic report is refused even when every other field is valid",
+    ),
+    (
+        "R1-BEN-06",
+        "test_failed_request_is_retained_and_fails_the_cell",
+        "a failed request is never deleted to improve the result",
+    ),
+    (
+        "R1-BEN-06",
+        "test_unbalanced_arm_order_is_rejected",
+        "arm order is part of block integrity",
+    ),
+    (
+        "R1-BEN-06",
+        "test_missing_cell_is_unproven_not_skipped",
+        "a missing cell is UNPROVEN, never silently omitted",
+    ),
+    (
+        "R1-BEN-07",
+        "test_spending_sums_to_one_and_never_restarts",
+        "the spending schedule telescopes to one and a repeated look is rejected",
+    ),
+    (
+        "R1-BEN-08",
+        "test_zero_denominator_leaves_p95_unresolved",
+        "a non-positive denominator cannot be inverted into a ratio",
+    ),
+    (
+        "R1-BEN-08",
+        "test_cherry_picked_representative_is_rejected",
+        "the representative draw is fixed by the block id, not by the data",
+    ),
+    (
+        "R1-BEN-09",
+        "test_stale_reuse_is_rejected_with_a_dependency_trace",
+        "a stale reuse record is rejected, not trusted",
+    ),
+    (
+        "R1-BEN-10",
+        "test_budget_must_reconcile_with_raw_blocks",
+        "declared cost must reconcile with the raw blocks",
+    ),
+]:
+    r1_extra(case, R1_BENCH_LOG, f"tests/test_benchmark_policy.py::{node}", reuse)
+
+R1_CASES.append(
+    {
+        "id": "R1-BEN-13",
+        "domain": "D14",
+        "expect": "the real smoke run is explicitly nonqualifying and counts its requests",
+    }
+)
+ev(
+    "R1-BEN-13",
+    kind="json-compare",
+    artifact=SMOKE,
+    selector="nonqualifying",
+    compare={"op": "eq", "value": True},
+    command="uv run python benchmarks/worker_paired.py --mode smoke --workload short_pass --json",
+)
+
 R1_FAMILIES = {
     prefix: [spec["id"] for spec in R1_CASES if spec["id"].startswith(prefix)]
-    for prefix in ("R1-STO-", "R1-SRC-", "R1-PRV-", "R1-DEC-", "R1-MAP-")
+    for prefix in ("R1-STO-", "R1-SRC-", "R1-PRV-", "R1-DEC-", "R1-MAP-", "R1-BEN-")
 }
 
 
@@ -910,7 +1072,9 @@ def _write_obligation_map(
                 mapped(
                     obligation_id,
                     claim_cases["C6"],
-                    "domain D14 is discharged by claim C6's six measured performance cases",
+                    "domain D14 is mapped to claim C6's sequential policy controls and "
+                    "six performance records; C6 is UNPROVEN, so no performance "
+                    "obligation is claimed discharged",
                 )
             )
         elif domain == "D03":
@@ -1046,14 +1210,14 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "id": case_id,
                 "parent": None,
-                "precondition": "30 matched pairs, alternating arms, one Linux host; no live provider",
-                "invariant": f"measured performance threshold {spec['selector']} satisfies {spec['compare']}",
-                "forbidden_outcome": "a threshold violation is averaged away or promoted",
-                "smallest_example": f"one report value at the boundary of {spec['selector']}",
-                "oracle": "independent threshold arithmetic on the sanitized 30-pair report",
+                "precondition": "sequential benchmark policy, one Linux host; no live provider; no fixed pair count",
+                "invariant": f"{spec['selector']} is {spec['compare']['value']} under the policy plan",
+                "forbidden_outcome": "a fixed pair count or a point summary is promoted as a performance PASS",
+                "smallest_example": f"one policy decision at {spec['selector']}",
+                "oracle": "independent sequential inference: plan mode collects nothing, so every cell is UNPROVEN",
                 "method": spec["command"],
                 "configuration": "offline transport benchmark",
-                "expected_result": "threshold holds",
+                "expected_result": "UNPROVEN (explicit stop reason)",
             }
         )
     write_jsonl("cases.jsonl", cases)
@@ -1076,9 +1240,10 @@ def main(argv: list[str] | None = None) -> int:
                 "environment": ENV,
                 "candidate_tree": provenance["candidate_tree_digest"],
                 "input_checksum": hashlib.sha256(str(record.get("selector")).encode()).hexdigest(),
-                "actual_result": "PASS",
-                "verdict": "PASS",
-                "reason": f"{record['kind']} selector resolved and matched the frozen expectation",
+                "actual_result": record.get("verdict", "PASS"),
+                "verdict": record.get("verdict", "PASS"),
+                "reason": record.get("reason")
+                or f"{record['kind']} selector resolved and matched the frozen expectation",
                 "reuse_argument": record.get("reuse_argument"),
                 "depends_on": [],
                 "valid_for": {
@@ -1100,10 +1265,8 @@ def main(argv: list[str] | None = None) -> int:
                     value = value[int(part)] if isinstance(value, list) else value[part]
                 row["observed_value"] = value
             evidence.append(row)
-    # The historical replay depends on the fresh benchmark measurement.
-    for row in evidence:
-        if row["case_id"].startswith("QAL-") and row["kind"] == "audit-row":
-            row["depends_on"] = ["AUD-D14-01"]
+    # The archived historical replay is self-contained: it no longer depends
+    # on a fresh fixed-count benchmark measurement.
     write_jsonl("evidence.jsonl", evidence)
 
     by_case: dict[str, list[str]] = {}
@@ -1152,20 +1315,36 @@ def main(argv: list[str] | None = None) -> int:
         (
             "C6",
             "Performance thresholds",
-            present([f"AUD-D14-{i:02d}" for i in range(1, 7)]),
+            present([f"AUD-D14-{i:02d}" for i in range(1, 7)]) + families["R1-BEN-"],
         ),
     ]
-    claim_rows = [
-        {
-            "id": claim_id,
-            "statement": statement,
-            "status": "PASS",
-            "case_ids": case_ids,
-            "evidence_ids": [eid for cid in case_ids for eid in by_case.get(cid, [])],
-            "reason": "every bound evidence record resolved with verdict PASS",
-        }
-        for claim_id, statement, case_ids in claims
-    ]
+
+    def claim_outcome(case_ids: list[str]) -> tuple[str, str]:
+        verdicts = [row["verdict"] for row in evidence if row["case_id"] in case_ids]
+        if verdicts and all(verdict == "PASS" for verdict in verdicts):
+            return "PASS", "every bound evidence record resolved with verdict PASS"
+        if any(verdict == "FAIL" for verdict in verdicts):
+            return "FAIL", "a bound evidence record failed"
+        reasons = [
+            row["reason"]
+            for row in evidence
+            if row["case_id"] in case_ids and row["verdict"] == "UNPROVEN"
+        ]
+        return "UNPROVEN", "unresolved: " + "; ".join(dict.fromkeys(reasons))
+
+    claim_rows = []
+    for claim_id, statement, case_ids in claims:
+        status, reason = claim_outcome(case_ids)
+        claim_rows.append(
+            {
+                "id": claim_id,
+                "statement": statement,
+                "status": status,
+                "case_ids": case_ids,
+                "evidence_ids": [eid for cid in case_ids for eid in by_case.get(cid, [])],
+                "reason": reason,
+            }
+        )
     claim_rows.append(
         {
             "id": "C7",
@@ -1179,20 +1358,37 @@ def main(argv: list[str] | None = None) -> int:
     write_jsonl("claims.jsonl", claim_rows)
 
     all_claims = [row["id"] for row in claim_rows if row["id"] != "C7"]
+    mandatory = [row for row in claim_rows if row["id"] != "C7"]
+    if all(row["status"] == "PASS" for row in mandatory):
+        decision_status = "PASS"
+        decision_reason = (
+            "all mandatory offline claims pass; live readiness (C7) is UNPROVEN "
+            "and blocks promotion"
+        )
+    elif any(row["status"] == "FAIL" for row in mandatory):
+        decision_status = "FAIL"
+        decision_reason = "a mandatory offline claim failed"
+    else:
+        unresolved = [row["id"] for row in mandatory if row["status"] != "PASS"]
+        decision_status = "UNPROVEN"
+        decision_reason = (
+            f"mandatory claim(s) {', '.join(unresolved)} are UNPROVEN under the "
+            "sequential policy; C7 also blocks promotion"
+        )
     decisions = [
         {
             "id": f"DEC-{configuration.replace(':', '-')}",
             "configuration": configuration,
-            "status": "PASS",
-            "scope": "offline transport, renderer, recovery, qualification and performance evidence",
+            "status": decision_status,
+            "scope": (
+                "offline transport, renderer, recovery and qualification evidence; "
+                "performance policy evidence with no promotion"
+            ),
             "claim_ids": all_claims,
             "blocking_claim_ids": ["C7"],
             "promotion_allowed": False,
             "defaults_changed": False,
-            "reason": (
-                "all mandatory offline claims pass; live readiness (C7) is UNPROVEN "
-                "and blocks promotion"
-            ),
+            "reason": decision_reason,
         }
         for configuration in (
             "oneshot:legacy",

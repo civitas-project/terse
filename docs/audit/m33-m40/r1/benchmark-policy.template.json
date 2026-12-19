@@ -1,0 +1,42 @@
+{
+  "_instructions": "Fill every null choice. error_allocation must name each supported cell and sum to at most family_alpha. cost_caps are budgets, not statistical parameters.",
+  "assumptions": null,
+  "baseline": null,
+  "candidate": null,
+  "cost_caps": {
+    "max_blocks_per_cell": null,
+    "max_process_starts": null,
+    "max_requests": null,
+    "max_wall_seconds": null
+  },
+  "decision_owner": null,
+  "environment_controls": {},
+  "error_allocation": null,
+  "family_alpha": null,
+  "invalidation_keys": null,
+  "looks": {
+    "schedule": "every-block",
+    "spending": "alpha/(k*(k+1))"
+  },
+  "method": null,
+  "metrics": {
+    "fallback_delta": {
+      "estimand": null,
+      "limit": 0.05,
+      "strict": false
+    },
+    "p50_delta": {
+      "estimand": null,
+      "limit": 0.0,
+      "strict": true
+    },
+    "p95_ratio": {
+      "estimand": null,
+      "limit": 1.25,
+      "strict": false
+    }
+  },
+  "policy_id": null,
+  "schema_version": 1,
+  "supported_cells": null
+}

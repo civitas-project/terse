@@ -33,4 +33,4 @@ tests/test_source_evidence_contract.py::test_correct_original_with_wrong_visible
 tests/test_source_evidence_contract.py::test_valid_reductions_with_contract_markers_are_accepted PASSED [ 96%]
 tests/test_source_evidence_contract.py::test_numeric_json_control_stays_typed PASSED [100%]
 
-============================== 25 passed in 0.60s ==============================
+============================== 25 passed in 0.51s ==============================

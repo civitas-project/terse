@@ -41,7 +41,7 @@ Tested on paired runs of identical coding tasks where an independent test suite 
 
 Live payload measurements on `agy`: a verbose `pytest -v` log dropped from `8,176 B` to `674 B` (`-91.8%`), and a repetitive file read dropped from `4,794 B` to `846 B` (`-82.4%`), with 100% exact slice recovery through MCP. See [Benchmarks & Evidence](docs/BENCHMARKS.md) for the full breakdown and limits.
 
-Offline IPC/renderer requalification makes no model calls and is reported separately in [§3 of the benchmark document](docs/BENCHMARKS.md): 30 matched pairs per workload at the current revision, per-request recovery and visible-meaning verdicts, and a versioned qualification gate with separate statuses per configuration. Its latency, byte and memory figures are not provider savings or task-quality evidence.
+Offline IPC/renderer requalification makes no model calls and is reported separately in [§3 of the benchmark document](docs/BENCHMARKS.md): matched blocks under a sequential policy with a declared error budget and stopping rule, per-request recovery and visible-meaning verdicts, and a versioned qualification gate with separate statuses per configuration. There is no universal pair count; a fixed-count run is a diagnostic only. Its latency, byte and memory figures are not provider savings or task-quality evidence.
 
 ---
 

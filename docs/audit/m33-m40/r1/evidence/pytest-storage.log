@@ -22,4 +22,4 @@ tests/test_storage_hardening.py::test_purge_all_then_index_again_on_same_service
 tests/test_storage_hardening.py::test_corrupt_generation_value_reports_corrupt_store PASSED [ 92%]
 tests/test_storage_hardening.py::test_blob_fifo_read_never_blocks PASSED [100%]
 
-============================== 14 passed in 1.80s ==============================
+============================== 14 passed in 1.08s ==============================

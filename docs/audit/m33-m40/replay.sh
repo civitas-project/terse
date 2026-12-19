@@ -74,8 +74,12 @@ candidate() {
     run pytest314 "$ROOT" uv run --python 3.14 pytest -q -ra
     run adaptive_dry_run "$ROOT" uv run python benchmarks/adaptive_live_eval.py --dry-run --json
     run compiler_microbench "$ROOT" uv run python benchmarks/eval_paired.py --compiler-microbench
-    run worker_quick "$ROOT" uv run python benchmarks/worker_paired.py --quick --json
-    run worker_30 "$ROOT" uv run python benchmarks/worker_paired.py --pairs 30 --json
+    # Performance is evidence-driven: a plan starts no benchmark subprocess,
+    # and one explicit smoke comparison checks the wiring. Qualification is
+    # never automatic: it needs an explicit request, a validated policy and an
+    # available budget, so it is not part of this replay.
+    run worker_plan "$ROOT" uv run python benchmarks/worker_paired.py --mode plan --policy docs/audit/m33-m40/r1/benchmark-policy.json --json
+    run worker_smoke "$ROOT" uv run python benchmarks/worker_paired.py --mode smoke --workload short_pass --json
     run wheel "$ROOT" uv build --wheel
     run wheel_install "$ROOT" sh -c "rm -rf '$OUT/wheel-venv' && python3 -m venv '$OUT/wheel-venv' && '$OUT/wheel-venv/bin/pip' install --quiet dist/terse-*.whl && '$OUT/wheel-venv/bin/terse' --version && '$OUT/wheel-venv/bin/pip' uninstall -y terse"
     run verify_candidate "$ROOT" uv run --locked python "$KIT_PREV/verify.py" --candidate

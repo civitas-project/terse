@@ -1,0 +1,204 @@
+{
+  "affected_cells": [
+    "short_pass/p50_delta",
+    "short_pass/p95_ratio",
+    "short_pass/fallback_delta",
+    "verbose_test_failure/p50_delta",
+    "verbose_test_failure/p95_ratio",
+    "verbose_test_failure/fallback_delta",
+    "repetitive_rows/p50_delta",
+    "repetitive_rows/p95_ratio",
+    "repetitive_rows/fallback_delta",
+    "source_snippet/p50_delta",
+    "source_snippet/p95_ratio",
+    "source_snippet/fallback_delta",
+    "nested_data/p50_delta",
+    "nested_data/p95_ratio",
+    "nested_data/fallback_delta",
+    "precision_json/p50_delta",
+    "precision_json/p95_ratio",
+    "precision_json/fallback_delta",
+    "large_unicode/p50_delta",
+    "large_unicode/p95_ratio",
+    "large_unicode/fallback_delta",
+    "near_limit/p50_delta",
+    "near_limit/p95_ratio",
+    "near_limit/fallback_delta",
+    "sustained_run",
+    "mixed_burst/oneshot:big-first",
+    "mixed_burst/oneshot:big-last",
+    "mixed_burst/worker:big-first",
+    "mixed_burst/worker:big-last"
+  ],
+  "affected_claims": [
+    "C6 performance thresholds",
+    "C7 live readiness and provider cost (blocked: no live authorization)"
+  ],
+  "benchmark_subprocesses_started": 0,
+  "budgets": {
+    "max_blocks_per_cell": 120,
+    "max_process_starts": 6000,
+    "max_requests": 20000,
+    "max_wall_seconds": 900
+  },
+  "changed_paths": [
+    "README.md",
+    "benchmarks/worker_paired.py",
+    "docs/BENCHMARKS.md",
+    "docs/audit/m33-m40/r1/ADDENDUM_BASELINE.txt",
+    "docs/audit/m33-m40/r1/BENCHMARK_POLICY.md",
+    "docs/audit/m33-m40/r1/PLAN.md",
+    "docs/audit/m33-m40/r1/REPORT.md",
+    "docs/audit/m33-m40/r1/RULINGS.md",
+    "docs/audit/m33-m40/r1/benchmark-policy.json",
+    "docs/audit/m33-m40/r1/benchmark-policy.template.json",
+    "docs/audit/m33-m40/r1/cases.jsonl",
+    "docs/audit/m33-m40/r1/claims.jsonl",
+    "docs/audit/m33-m40/r1/decisions.jsonl",
+    "docs/audit/m33-m40/r1/evidence.jsonl",
+    "docs/audit/m33-m40/r1/evidence/benchmark-plan.json",
+    "docs/audit/m33-m40/r1/evidence/benchmark-smoke.json",
+    "docs/audit/m33-m40/r1/evidence/checker-mutations.json",
+    "docs/audit/m33-m40/r1/evidence/commands.jsonl",
+    "docs/audit/m33-m40/r1/evidence/pytest-accounting.log",
+    "docs/audit/m33-m40/r1/evidence/pytest-benchmark-policy.log",
+    "docs/audit/m33-m40/r1/evidence/pytest-qualification.log",
+    "docs/audit/m33-m40/r1/evidence/pytest-r1-decisions.log",
+    "docs/audit/m33-m40/r1/evidence/pytest-r1-provenance.log",
+    "docs/audit/m33-m40/r1/evidence/pytest-r1-source.log",
+    "docs/audit/m33-m40/r1/evidence/pytest-r1-storage.log",
+    "docs/audit/m33-m40/r1/evidence/pytest-source.log",
+    "docs/audit/m33-m40/r1/evidence/pytest-storage.log",
+    "docs/audit/m33-m40/r1/inventory.json",
+    "docs/audit/m33-m40/r1/inventory.sha256",
+    "docs/audit/m33-m40/r1/obligation_map.jsonl",
+    "docs/audit/m33-m40/r1/provenance.json",
+    "docs/audit/m33-m40/replay.sh",
+    "docs/audit/m33-m40/tools/build_package.py",
+    "docs/audit/m33-m40/tools/check_mutations.py",
+    "tests/test_benchmark_policy.py",
+    "tests/test_benchmark_qualification.py",
+    "tests/test_r1_provenance.py"
+  ],
+  "deferred_work": [
+    "short_pass/p95_ratio: upper p95 rank unreachable (~4761 blocks at this alpha share; cap 120), so no run is started for it",
+    "verbose_test_failure/p95_ratio: upper p95 rank unreachable (~4761 blocks at this alpha share; cap 120), so no run is started for it",
+    "repetitive_rows/p95_ratio: upper p95 rank unreachable (~4761 blocks at this alpha share; cap 120), so no run is started for it",
+    "source_snippet/p95_ratio: upper p95 rank unreachable (~4761 blocks at this alpha share; cap 120), so no run is started for it",
+    "nested_data/p95_ratio: upper p95 rank unreachable (~4761 blocks at this alpha share; cap 120), so no run is started for it",
+    "precision_json/p95_ratio: upper p95 rank unreachable (~4761 blocks at this alpha share; cap 120), so no run is started for it",
+    "large_unicode/p95_ratio: upper p95 rank unreachable (~4761 blocks at this alpha share; cap 120), so no run is started for it",
+    "near_limit/p95_ratio: upper p95 rank unreachable (~4761 blocks at this alpha share; cap 120), so no run is started for it",
+    "sustained 200-request exposure: a distinct resource contract, only when invalidated and affordable",
+    "full renderer matrix, both mixed orders and hook generations: required for a complete release decision, not for plan or smoke"
+  ],
+  "dependencies": {
+    "bridge": "5830698f8b375e8bcdbbecd5596069a60f8fabe5b42963a6073e1237888da4e6",
+    "configuration": "0f377b13914411e01f73c392d0983b1f591c80027b7a9cb0f5597e55f6510dc7",
+    "environment": "4b87164e3de422757a0aa7a6c03df8e7cc7725311fcc456dcd8d4956293cc06d",
+    "fixtures": "fb37567802e055c00a9229855f43b202c398a3c44de89ac0f40dbb197f222eaa",
+    "oracle": "worker-paired-oracle-v2",
+    "policy": "abf852ec7b72835a631fe63686ad146f778a57f2c5e6865417666f8904fc2f97",
+    "runtime": "66046d7580060e6f003b6218d28ab401c3bb4186f0bcdccdacffc9aeacf9b8f7",
+    "source": "3ca5c66ba4e594d4cbba2b75522551e01bf18452b6bd0ca150234690e43d22ad",
+    "tests": "9985463a61781a196181edd032a0ed03e90bc3cb194ca1abe16e86bfccd03c66",
+    "workloads": "5ba949ab443cf79a14fa24ea4a0ecce01616df6b7c962b781ca6a0c506146ac0"
+  },
+  "expected_costs": {
+    "per_workload_upper": {
+      "large_unicode": {
+        "blocks_upper": 120,
+        "process_starts_upper": 2880,
+        "requests_upper": 2640
+      },
+      "near_limit": {
+        "blocks_upper": 120,
+        "process_starts_upper": 1200,
+        "requests_upper": 960
+      },
+      "nested_data": {
+        "blocks_upper": 120,
+        "process_starts_upper": 5280,
+        "requests_upper": 5040
+      },
+      "precision_json": {
+        "blocks_upper": 120,
+        "process_starts_upper": 5280,
+        "requests_upper": 5040
+      },
+      "repetitive_rows": {
+        "blocks_upper": 120,
+        "process_starts_upper": 5280,
+        "requests_upper": 5040
+      },
+      "short_pass": {
+        "blocks_upper": 120,
+        "process_starts_upper": 5280,
+        "requests_upper": 5040
+      },
+      "source_snippet": {
+        "blocks_upper": 120,
+        "process_starts_upper": 5280,
+        "requests_upper": 5040
+      },
+      "verbose_test_failure": {
+        "blocks_upper": 120,
+        "process_starts_upper": 5280,
+        "requests_upper": 5040
+      }
+    },
+    "provenance": "worst case from the policy cost caps; a budget, not a promise",
+    "wall_seconds_cap": 900
+  },
+  "invalidated_evidence": [
+    {
+      "evidence": "previous",
+      "reasons": [
+        "no prior sequential evidence artifact supplied"
+      ]
+    }
+  ],
+  "kind": "worker-paired-plan",
+  "mode": "plan",
+  "performance": {
+    "cells": {
+      "fallback_delta": {
+        "reason": "no sequential evidence was collected",
+        "status": "UNPROVEN"
+      },
+      "p50_delta": {
+        "reason": "no sequential evidence was collected",
+        "status": "UNPROVEN"
+      },
+      "p95_ratio": {
+        "reason": "upper p95 rank unreachable: ~4761 blocks at the smallest alpha share; cap 120",
+        "status": "UNPROVEN"
+      },
+      "sustained_run": {
+        "reason": "not run in plan mode: a distinct 200-request exposure contract",
+        "status": "UNPROVEN"
+      }
+    },
+    "claim_status": "UNPROVEN"
+  },
+  "policy": {
+    "id": "r1-conservative-dkw-v1",
+    "path": "docs/audit/m33-m40/r1/benchmark-policy.json",
+    "problems": [],
+    "sha256": "abf852ec7b72835a631fe63686ad146f778a57f2c5e6865417666f8904fc2f97",
+    "valid": true
+  },
+  "reusable_evidence": [],
+  "schema_version": 3,
+  "versions": {
+    "bun": "1.4.5",
+    "cpu": "x86_64",
+    "diff_digest": "d618961d376528145c9331898e28a8f69afe3fba953f6c1d883d71ff65545a17",
+    "host": "Linux-x86_64",
+    "oracle": "worker-paired-oracle-v2",
+    "python": "3.12.16",
+    "seed": 1234,
+    "terse_head": "55280522dcd21b37af2a3ce43292ae3fd684cd2c",
+    "uv": "0.13.9"
+  }
+}

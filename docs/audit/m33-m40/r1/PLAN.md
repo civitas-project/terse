@@ -90,3 +90,22 @@ R1 case families:
   recomputed verdict, promotion refusal and full-checker mutations.
 - `R1-MAP-01..03`: 105-obligation mapping completeness, foreign keys and
   invalidation propagation.
+- `R1-BEN-01..13`: sequential policy, bounded plan/smoke, no fixed-count
+  authority, raw-block integrity, alpha-ledger resume, open-tail handling,
+  dependency invalidation, summary recomputation and historical replay.
+
+## Addendum: benchmark sampling policy (supersedes the R1 section 6 sampling)
+
+The benchmark addendum replaced the fixed-count instruction. The frozen
+context above is unchanged; only the sampling path is superseded.
+
+- There is no universal pair count. `--mode plan` starts nothing, `--mode
+  smoke` is one explicit nonqualifying comparison, and `--mode qualify
+  --policy FILE` is the only release path, bounded by requests, process starts
+  and a monotonic deadline.
+- The policy is an independent input with explicit risks, allocation, looks,
+  environment controls and cost caps. Missing choices are rejected.
+- Evidence is reused only for unchanged declared dependencies; a stale cell is
+  invalidated with its dependency trace.
+- The R1 allocation cannot resolve p95 (about 4,761 blocks needed, 120
+  allowed), so C6 stays UNPROVEN and no default is promoted.

@@ -37,7 +37,7 @@ tests/test_benchmark_qualification.py::test_four_of_five_eligible_burst_calls_bl
 tests/test_benchmark_qualification.py::test_p95_boundary_is_inclusive_then_blocks PASSED [ 58%]
 tests/test_benchmark_qualification.py::test_fallback_boundary_is_inclusive_then_blocks PASSED [ 60%]
 tests/test_benchmark_qualification.py::test_sustained_run_boundaries PASSED [ 62%]
-tests/test_benchmark_qualification.py::test_no_warm_latency_improvement_blocks PASSED [ 64%]
+tests/test_benchmark_qualification.py::test_point_summaries_cannot_authorize_performance PASSED [ 64%]
 tests/test_benchmark_qualification.py::test_renderer_exact_recovery_failure_blocks PASSED [ 66%]
 tests/test_benchmark_qualification.py::test_renderer_growth_blocks_and_flags_regression PASSED [ 68%]
 tests/test_benchmark_qualification.py::test_renderer_regression_does_not_disqualify_proven_legacy_path PASSED [ 70%]
@@ -56,4 +56,4 @@ tests/test_benchmark_qualification.py::test_stale_candidate_digest_is_incomplete
 tests/test_benchmark_qualification.py::test_report_roundtrip_through_the_real_writer PASSED [ 97%]
 tests/test_benchmark_qualification.py::test_context_tables_body_association_blocks PASSED [100%]
 
-============================== 48 passed in 8.27s ==============================
+============================== 48 passed in 6.48s ==============================

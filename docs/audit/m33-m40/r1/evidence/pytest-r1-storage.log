@@ -45,4 +45,4 @@ tests/test_residual_b06.py::test_b06_clear_all_never_descends_symlinked_subdir P
 tests/test_residual_b06.py::test_b06_clear_all_symlinked_state_dir_refused PASSED [ 97%]
 tests/test_residual_b06.py::test_b06_uninstall_never_rmdirs_through_symlinked_plugin_dir PASSED [100%]
 
-============================== 37 passed in 2.13s ==============================
+============================== 37 passed in 1.93s ==============================
