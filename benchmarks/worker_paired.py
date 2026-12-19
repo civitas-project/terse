@@ -2530,10 +2530,20 @@ def _budget_problems(
         if not isinstance(attempts_raw, list):
             problems.append("budget attempts section is malformed")
         else:
+            seen_attempts: set[tuple[Any, Any, Any, Any]] = set()
             for attempt in attempts_raw:
                 if not isinstance(attempt, dict):
                     problems.append("budget attempt entry is malformed")
                     continue
+                attempt_key = (
+                    attempt.get("workload"),
+                    attempt.get("block"),
+                    attempt.get("arm"),
+                    attempt.get("attempt_id"),
+                )
+                if attempt_key in seen_attempts:
+                    problems.append(f"duplicate attempt record: {attempt_key}")
+                seen_attempts.add(attempt_key)
                 req = attempt.get("requests")
                 st = attempt.get("process_starts")
                 ws = attempt.get("wall_s", 0.0)
@@ -2627,6 +2637,14 @@ def _sequential_performance(
                 if metric != "p95_ratio":
                     problems.append(f"{cell}: metric cannot be marked unreachable")
                     cells[cell] = {"status": "UNPROVEN", "reason": "invalid unreachable metric"}
+                    continue
+                min_p95_blocks = _minimum_blocks_for_finite_p95(policy["error_allocation"][cell])
+                if policy["cost_caps"]["max_blocks_per_cell"] >= min_p95_blocks:
+                    problems.append(f"{cell}: p95_ratio is reachable under policy cost_caps")
+                    cells[cell] = {
+                        "status": "UNPROVEN",
+                        "reason": "p95_ratio is reachable under policy cost_caps",
+                    }
                     continue
                 if (
                     entry.get("status") != "UNPROVEN"
@@ -2841,7 +2859,10 @@ def _load_artifact(path: str | None) -> dict[str, Any] | None:
 
 
 def _policy_file(
-    path: str | None, *, authorized_digests: set[str] | None = None
+    path: str | None,
+    *,
+    decision: dict[str, Any] | None = None,
+    mode: str = "plan",
 ) -> tuple[dict[str, Any] | None, list[str]]:
     if path is None:
         return None, ["no policy supplied (--policy)"]
@@ -2851,8 +2872,23 @@ def _policy_file(
     policy, errors = validate_policy(data)
     if policy is None or errors:
         return None, errors
-    if authorized_digests is None or policy_digest(policy) not in authorized_digests:
+    if decision is None:
         return None, ["policy is not authorized by an operator decision"]
+    auth_errors: list[str] = []
+    if decision.get("allowed_policy_sha256") != policy_digest(policy):
+        auth_errors.append("policy is not authorized by an operator decision")
+    if decision.get("owner") != policy.get("decision_owner"):
+        auth_errors.append("authorization owner does not match policy decision_owner")
+    scope = decision.get("scope")
+    if scope not in ("plan", "qualify") or (mode == "qualify" and scope != "qualify"):
+        auth_errors.append("authorization scope does not permit this mode")
+    head = _git_output("rev-parse", "HEAD")
+    if not head or decision.get("candidate_revision") != head:
+        auth_errors.append("authorization candidate_revision does not match HEAD")
+    if "caps" in decision and decision.get("caps") != policy.get("cost_caps"):
+        auth_errors.append("authorization caps do not match policy cost_caps")
+    if auth_errors:
+        return None, auth_errors
     return policy, []
 
 
@@ -3210,6 +3246,9 @@ def _collect_sequential(
             raise ValueError(
                 f"inconsistent resumed blocks: {resumed_used['blocks']} != {total_resumed_blocks}"
             )
+        resume_errors = _budget_problems(resume, policy, blocks)
+        if resume_errors:
+            raise ValueError(f"invalid resumed checkpoint: {'; '.join(resume_errors)}")
     max_wall = float(caps["max_wall_seconds"])
     used_wall = float(budget["used"]["wall_seconds"])
     remaining_wall = max(0.0, max_wall - used_wall)
@@ -3626,7 +3665,7 @@ def _text_summary(value: dict[str, Any]) -> str:
     return _serialize_report(value)
 
 
-def _load_authorization(auth_path: Path | None) -> tuple[set[str] | None, list[str]]:
+def _load_authorization(auth_path: Path | None) -> tuple[dict[str, Any] | None, list[str]]:
     """Load an explicit operator authorization decision external to any report."""
     if auth_path is None:
         return None, []
@@ -3640,8 +3679,7 @@ def _load_authorization(auth_path: Path | None) -> tuple[set[str] | None, list[s
     for field in required_str:
         if not _nonempty(raw.get(field)):
             return None, [f"authorization missing required field {field!r}"]
-    digest = str(raw["allowed_policy_sha256"])
-    return {digest}, []
+    return raw, []
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3698,15 +3736,17 @@ def main(argv: list[str] | None = None) -> int:
     if mode == "smoke" and args.workload is None:
         parser.error("--mode smoke requires --workload")
 
-    authorized_digests, auth_problems = _load_authorization(args.authorization)
+    decision, auth_problems = _load_authorization(args.authorization)
+    policy: dict[str, Any] | None = None
+    policy_problems: list[str] = []
+    if mode in ("plan", "qualify"):
+        if args.policy is not None or mode == "qualify":
+            policy, policy_problems = _policy_file(args.policy, decision=decision, mode=mode)
+        else:
+            policy_problems = ["no policy supplied (--policy)"]
+        policy_problems = [*auth_problems, *policy_problems]
 
     if mode == "plan":
-        policy, policy_problems = (None, ["no policy supplied (--policy)"])
-        if args.policy is not None:
-            policy, policy_problems = _policy_file(
-                args.policy, authorized_digests=authorized_digests
-            )
-        policy_problems = [*auth_problems, *policy_problems]
         plan = _build_plan(
             policy,
             policy_problems,
@@ -3717,26 +3757,23 @@ def main(argv: list[str] | None = None) -> int:
         print(_serialize_report(plan) if args.json else _text_summary(plan))
         return 0
 
-    if mode == "qualify":
-        policy, policy_problems = _policy_file(args.policy, authorized_digests=authorized_digests)
-        policy_problems = [*auth_problems, *policy_problems]
-        if policy is None:
-            unavailable = {
-                "kind": "worker-paired-evidence",
-                "schema_version": EVIDENCE_SCHEMA_VERSION,
-                "mode": "qualify",
-                "evidence_kind": "measured",
-                "status": "UNPROVEN",
-                "reasons": policy_problems,
-                "versions": _versions(),
-                "dependencies": _dependency_identity(None),
-                "blocks": {},
-                "cells": {},
-                "alpha_ledger": [],
-                "budget": {"declared": None, "used": None},
-            }
-            print(_serialize_report(unavailable) if args.json else _text_summary(unavailable))
-            return 1
+    if mode == "qualify" and policy is None:
+        unavailable = {
+            "kind": "worker-paired-evidence",
+            "schema_version": EVIDENCE_SCHEMA_VERSION,
+            "mode": "qualify",
+            "evidence_kind": "measured",
+            "status": "UNPROVEN",
+            "reasons": policy_problems,
+            "versions": _versions(),
+            "dependencies": _dependency_identity(None),
+            "blocks": {},
+            "cells": {},
+            "alpha_ledger": [],
+            "budget": {"declared": None, "used": None},
+        }
+        print(_serialize_report(unavailable) if args.json else _text_summary(unavailable))
+        return 1
 
     bun = shutil.which("bun")
     if bun is None:
