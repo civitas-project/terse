@@ -2479,6 +2479,61 @@ def _ledger_problems(ledger: Any, policy: dict[str, Any]) -> list[str]:
     return problems
 
 
+def _attempt_key(attempt: dict[str, Any]) -> tuple[str, int, str, str | int | None] | None:
+    workload = attempt.get("workload")
+    block = attempt.get("block")
+    arm = attempt.get("arm")
+    attempt_id = attempt.get("attempt_id")
+    if not isinstance(workload, str) or not _count(block) or not isinstance(arm, str):
+        return None
+    if attempt_id is not None and (
+        isinstance(attempt_id, bool) or not isinstance(attempt_id, (str, int))
+    ):
+        return None
+    return (workload, block, arm, attempt_id)
+
+
+def _resume_ledger_problems(
+    resume: dict[str, Any], policy: dict[str, Any], blocks: dict[str, Any]
+) -> list[str]:
+    ledger_raw = resume.get("alpha_ledger")
+    problems = _ledger_problems(ledger_raw, policy)
+    if not isinstance(ledger_raw, list):
+        return problems
+    expected_looks: set[tuple[str, int]] = set()
+    for workload in REQUIRED_WORKLOADS:
+        raw = blocks.get(workload) or []
+        if not raw:
+            continue
+        supported = [cell for cell in policy["supported_cells"] if _split_cell(cell)[0] == workload]
+        if not supported:
+            continue
+        parsed = _parse_blocks(raw)
+        for cell in supported:
+            metric = _split_cell(cell)[1]
+            decision = _cell_status(
+                metric,
+                parsed,
+                policy["error_allocation"][cell],
+                policy["baseline"],
+                policy["candidate"],
+            )
+            for look in decision.get("looks") or []:
+                expected_looks.add((cell, look["look"]))
+    actual_looks = {
+        (e.get("cell"), e.get("look"))
+        for e in ledger_raw
+        if isinstance(e, dict) and isinstance(e.get("cell"), str) and _count(e.get("look"))
+    }
+    missing_looks = sorted(expected_looks - actual_looks)
+    if missing_looks:
+        problems.append(f"alpha ledger missing {len(missing_looks)} expected look(s)")
+    extra_looks = sorted(actual_looks - expected_looks)
+    if extra_looks:
+        problems.append(f"alpha ledger has {len(extra_looks)} unexpected extra look(s)")
+    return problems
+
+
 def _budget_problems(
     evidence: dict[str, Any], policy: dict[str, Any], blocks: dict[str, Any]
 ) -> list[str]:
@@ -2535,12 +2590,10 @@ def _budget_problems(
                 if not isinstance(attempt, dict):
                     problems.append("budget attempt entry is malformed")
                     continue
-                attempt_key = (
-                    attempt.get("workload"),
-                    attempt.get("block"),
-                    attempt.get("arm"),
-                    attempt.get("attempt_id"),
-                )
+                attempt_key = _attempt_key(attempt)
+                if attempt_key is None:
+                    problems.append("budget attempt identity is malformed")
+                    continue
                 if attempt_key in seen_attempts:
                     problems.append(f"duplicate attempt record: {attempt_key}")
                 seen_attempts.add(attempt_key)
@@ -2568,6 +2621,55 @@ def _budget_problems(
     if not _finite_number(used.get("wall_seconds")) or used["wall_seconds"] + 1e-9 < wall:
         problems.append("budget wall_seconds is below the measured arm wall time")
     return problems
+
+
+def _verify_reused_cell(
+    cell: str,
+    workload: str,
+    entry: dict[str, Any],
+    raw: list[dict[str, Any]],
+    policy: dict[str, Any],
+    evidence: dict[str, Any],
+) -> str | None:
+    """Return None when reused cell has positive independent verification, else reason."""
+    expected = _declared_dependencies(entry.get("dependencies"), policy["invalidation_keys"])
+    current = _declared_dependencies(
+        _cell_dependencies(workload, policy), policy["invalidation_keys"]
+    )
+    if expected is None or current is None or expected != current:
+        return "reused evidence does not match current dependencies"
+    if not _nonempty(entry.get("original_revision")):
+        return "reused evidence has no original revision"
+    if not _nonempty(entry.get("source_evidence_sha256")):
+        return "reused evidence has no source digest"
+    manifest = entry.get("source_manifest")
+    if not isinstance(manifest, dict):
+        return "reused evidence source could not be verified"
+    raw_digest = hashlib.sha256(_serialize_report(raw).encode()).hexdigest()
+    if manifest.get("raw_blocks_sha256") != raw_digest:
+        return "reused evidence raw artifact digest mismatch"
+    if manifest.get("source_evidence_sha256") != entry.get("source_evidence_sha256"):
+        return "reused evidence source digest mismatch"
+    if manifest.get("original_revision") != entry.get("original_revision"):
+        return "reused evidence revision mismatch"
+    manifest_deps = _declared_dependencies(
+        manifest.get("dependencies"), policy["invalidation_keys"]
+    )
+    if manifest_deps is None or manifest_deps != current:
+        return "reused evidence manifest dependencies mismatch"
+    expected_versions = (
+        evidence.get("versions") if isinstance(evidence.get("versions"), dict) else _versions()
+    )
+    if manifest.get("versions") != expected_versions:
+        return "reused evidence versions mismatch"
+    if manifest.get("policy_sha256") != policy_digest(policy):
+        return "reused evidence policy mismatch"
+    if manifest.get("oracle") != policy.get("oracle"):
+        return "reused evidence oracle mismatch"
+    covered = manifest.get("covered_cells")
+    if manifest.get("workload") != workload or not isinstance(covered, list) or cell not in covered:
+        return "reused evidence coverage mismatch"
+    return None
 
 
 def _sequential_performance(
@@ -2614,24 +2716,24 @@ def _sequential_performance(
                 cells[cell] = {"status": "UNPROVEN", "reason": "malformed raw blocks"}
                 continue
             if entry.get("reused") is True:
-                expected = _declared_dependencies(
-                    entry.get("dependencies"), policy["invalidation_keys"]
+                reuse_error = _verify_reused_cell(cell, workload, entry, raw, policy, evidence)
+                if reuse_error is not None:
+                    problems.append(f"{cell}: {reuse_error}")
+                    cells[cell] = {
+                        "status": "UNPROVEN",
+                        "reason": reuse_error,
+                        "reused": True,
+                    }
+                    continue
+                recomputed_reuse = _cell_status(
+                    metric,
+                    parsed,
+                    policy["error_allocation"][cell],
+                    policy["baseline"],
+                    policy["candidate"],
                 )
-                current = _declared_dependencies(
-                    _cell_dependencies(workload, policy), policy["invalidation_keys"]
-                )
-                if expected is None or current is None or expected != current:
-                    problems.append(f"{cell}: reused evidence does not match current dependencies")
-                if not _nonempty(entry.get("original_revision")):
-                    problems.append(f"{cell}: reused evidence has no original revision")
-                if not _nonempty(entry.get("source_evidence_sha256")):
-                    problems.append(f"{cell}: reused evidence has no source digest")
-                problems.append(f"{cell}: reused evidence source could not be verified")
-                cells[cell] = {
-                    "status": "UNPROVEN",
-                    "reason": "reused evidence source could not be verified",
-                    "reused": True,
-                }
+                recomputed_reuse["reused"] = True
+                cells[cell] = recomputed_reuse
                 continue
             if entry.get("unreachable") is True:
                 if metric != "p95_ratio":
@@ -2799,10 +2901,13 @@ def verdict_exit_code(qualification_report: dict[str, Any], *, quick: bool) -> i
     """
     if quick:
         return 0
-    configurations = qualification_report.get("configurations") or {}
-    if not configurations:
+    configurations = qualification_report.get("configurations")
+    if not isinstance(configurations, dict):
         return 1
-    return 0 if all(entry.get("status") == "qualified" for entry in configurations.values()) else 1
+    combined = configurations.get("combined")
+    if not isinstance(combined, dict):
+        return 1
+    return 0 if combined.get("status") == "qualified" else 1
 
 
 def _hook_runs(
@@ -2862,8 +2967,13 @@ def _policy_file(
     path: str | None,
     *,
     decision: dict[str, Any] | None = None,
+    authorized_digests: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
     mode: str = "plan",
 ) -> tuple[dict[str, Any] | None, list[str]]:
+    if decision is not None and authorized_digests is not None:
+        return None, [
+            "ambiguous policy authorization: both decision and authorized_digests provided"
+        ]
     if path is None:
         return None, ["no policy supplied (--policy)"]
     data = _load_artifact(path)
@@ -2872,6 +2982,10 @@ def _policy_file(
     policy, errors = validate_policy(data)
     if policy is None or errors:
         return None, errors
+    if authorized_digests is not None:
+        if policy_digest(policy) not in authorized_digests:
+            return None, ["policy is not authorized by an operator decision"]
+        return policy, []
     if decision is None:
         return None, ["policy is not authorized by an operator decision"]
     auth_errors: list[str] = []
@@ -2882,10 +2996,19 @@ def _policy_file(
     scope = decision.get("scope")
     if scope not in ("plan", "qualify") or (mode == "qualify" and scope != "qualify"):
         auth_errors.append("authorization scope does not permit this mode")
-    head = _git_output("rev-parse", "HEAD")
+    head_bytes = _git_output("rev-parse", "HEAD")
+    head = head_bytes.decode("utf-8", errors="replace").strip() if head_bytes else ""
     if not head or decision.get("candidate_revision") != head:
         auth_errors.append("authorization candidate_revision does not match HEAD")
-    if "caps" in decision and decision.get("caps") != policy.get("cost_caps"):
+    caps = decision.get("caps")
+    cost_caps = policy.get("cost_caps")
+    if (
+        not isinstance(caps, dict)
+        or not isinstance(cost_caps, dict)
+        or set(caps.keys()) != set(cost_caps.keys())
+        or any(not isinstance(v, int) or isinstance(v, bool) or v <= 0 for v in caps.values())
+        or caps != cost_caps
+    ):
         auth_errors.append("authorization caps do not match policy cost_caps")
     if auth_errors:
         return None, auth_errors
@@ -3249,6 +3372,9 @@ def _collect_sequential(
         resume_errors = _budget_problems(resume, policy, blocks)
         if resume_errors:
             raise ValueError(f"invalid resumed checkpoint: {'; '.join(resume_errors)}")
+        ledger_errors = _resume_ledger_problems(resume, policy, blocks)
+        if ledger_errors:
+            raise ValueError(f"invalid resumed alpha_ledger: {'; '.join(ledger_errors)}")
     max_wall = float(caps["max_wall_seconds"])
     used_wall = float(budget["used"]["wall_seconds"])
     remaining_wall = max(0.0, max_wall - used_wall)
@@ -3804,24 +3930,7 @@ def main(argv: list[str] | None = None) -> int:
             print(_serialize_report(smoke) if args.json else _text_summary(smoke))
             return 0
 
-        policy, policy_problems = _policy_file(args.policy)
-        if policy is None:
-            unavailable = {
-                "kind": "worker-paired-evidence",
-                "schema_version": EVIDENCE_SCHEMA_VERSION,
-                "mode": "qualify",
-                "evidence_kind": "measured",
-                "status": "UNPROVEN",
-                "reasons": policy_problems,
-                "versions": _versions(),
-                "dependencies": _dependency_identity(None),
-                "blocks": {},
-                "cells": {},
-                "alpha_ledger": [],
-                "budget": {"declared": None, "used": None},
-            }
-            print(_serialize_report(unavailable) if args.json else _text_summary(unavailable))
-            return 1
+        assert policy is not None
         controls = _environment_control_problems(policy)
         if controls:
             blocked = {
@@ -3852,17 +3961,21 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-        collected = _collect_sequential(
-            work,
-            ws,
-            python,
-            data,
-            wrapper_log,
-            cache,
-            policy,
-            _load_artifact(args.reuse_from),
-            resume,
-        )
+        try:
+            collected = _collect_sequential(
+                work,
+                ws,
+                python,
+                data,
+                wrapper_log,
+                cache,
+                policy,
+                _load_artifact(args.reuse_from),
+                resume,
+            )
+        except ValueError as error:
+            print(f"invalid resume evidence: {error}", file=sys.stderr)
+            return 2
     evidence: dict[str, Any] = {
         "kind": "worker-paired-evidence",
         "schema_version": EVIDENCE_SCHEMA_VERSION,
@@ -3878,7 +3991,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     evidence["qualification"] = qualification(evidence, policy=policy)
     print(_serialize_report(evidence) if args.json else _text_summary(evidence))
-    return 0 if evidence["qualification"].get("status") == "PASS" else 1
+    return verdict_exit_code(evidence["qualification"], quick=False)
 
 
 if __name__ == "__main__":

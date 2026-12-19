@@ -210,6 +210,7 @@ class WorkspaceStore:
                 self.db_path = candidate
                 self._custom_db = True
         self._owned_temps: dict[tuple[str, str], tuple[int, int]] = {}
+        self._active_temps: set[tuple[str, str]] = set()
         self._db_identity = self.db_path.resolve()
         if self._custom_db:
             # A custom database never owns its parent directory. Each database
@@ -962,6 +963,8 @@ class WorkspaceStore:
         return str(row["ref_id"]), str(row["relpath"]), float(row["expires_at"])
 
     def _unlink_verified_temp(self, sub_fd: int, prefix: str, name: str) -> bool:
+        if (prefix, name) in self._active_temps:
+            return False
         expected_id = self._owned_temps.get((prefix, name))
         if expected_id is None:
             return False
@@ -978,7 +981,7 @@ class WorkspaceStore:
         return True
 
     def _ensure_blob_bytes(
-        self, digest: str, data: bytes, *, allow_repair: bool = False
+        self, digest: str, data: bytes, *, expected_id: tuple[int, int] | None = None
     ) -> tuple[bool, tuple[int, int] | None]:
         """Make the blob file exist with exactly `data`, verifying reuse.
 
@@ -1007,7 +1010,7 @@ class WorkspaceStore:
                 if hashlib.sha256(existing).hexdigest() == digest:
                     os.fsync(sub_fd)  # entry durable before the association commits
                     return False, None
-                if not allow_repair:
+                if expected_id is None or (st.st_dev, st.st_ino) != expected_id:
                     raise CorruptStoreError(
                         f"existing blob content differs from expected digest {digest}"
                     )
@@ -1024,6 +1027,7 @@ class WorkspaceStore:
                     created_tmp = candidate
                     st_tmp = os.fstat(fd)
                     self._owned_temps[(digest[:2], tmp_name)] = (st_tmp.st_dev, st_tmp.st_ino)
+                    self._active_temps.add((digest[:2], tmp_name))
                     break
                 except FileExistsError:
                     continue
@@ -1049,11 +1053,13 @@ class WorkspaceStore:
             return True, (st_pub.st_dev, st_pub.st_ino)
         except BaseException:
             if tmp_name is not None:
+                self._active_temps.discard((digest[:2], tmp_name))
                 with suppress(OSError):
                     self._unlink_verified_temp(sub_fd, digest[:2], tmp_name)
             raise
         finally:
             if created_tmp is not None:
+                self._active_temps.discard((digest[:2], created_tmp))
                 self._owned_temps.pop((digest[:2], created_tmp), None)
             os.close(sub_fd)
 
@@ -1068,23 +1074,28 @@ class WorkspaceStore:
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                known = (
-                    conn.execute(
-                        "SELECT 1 FROM blob_ownership WHERE digest=? LIMIT 1", (digest,)
-                    ).fetchone()
-                    is not None
-                    or conn.execute(
-                        "SELECT 1 FROM blobs WHERE digest=? LIMIT 1", (digest,)
-                    ).fetchone()
-                    is not None
+                ownership_row = conn.execute(
+                    "SELECT st_dev, st_ino FROM blob_ownership WHERE digest=? LIMIT 1",
+                    (digest,),
+                ).fetchone()
+                expected_id = (
+                    (int(ownership_row[0]), int(ownership_row[1]))
+                    if ownership_row is not None
+                    and ownership_row[0] is not None
+                    and ownership_row[1] is not None
+                    else None
                 )
                 created_by_terse, created_id = self._ensure_blob_bytes(
-                    digest, data, allow_repair=known
+                    digest, data, expected_id=expected_id
                 )
                 if created_by_terse and created_id is not None:
                     conn.execute(
-                        "INSERT OR IGNORE INTO blob_ownership(digest, created_at, st_dev, st_ino)"
-                        " VALUES(?,?,?,?)",
+                        "INSERT INTO blob_ownership(digest, created_at, st_dev, st_ino)"
+                        " VALUES(?,?,?,?)"
+                        " ON CONFLICT(digest) DO UPDATE SET"
+                        " created_at=excluded.created_at,"
+                        " st_dev=excluded.st_dev,"
+                        " st_ino=excluded.st_ino",
                         (digest, time.time(), created_id[0], created_id[1]),
                     )
                 # The legacy per-digest row keeps the maximum expiry for
@@ -1448,21 +1459,8 @@ class WorkspaceStore:
                     # Unlink regular files dirfd-relatively only; a planted
                     # symlink is left in place, never followed.
                     if st is not None:
-                        if not stat_module.S_ISREG(st.st_mode):
-                            conn.rollback()
-                            return "pending"
-                        if not self._file_matches_digest(sub_fd, digest, digest):
-                            conn.rollback()
-                            return "pending"
-                        owned_row = conn.execute(
-                            "SELECT st_dev, st_ino FROM blob_ownership WHERE digest=?", (digest,)
-                        ).fetchone()
-                        if (
-                            owned_row is not None
-                            and owned_row[0] is not None
-                            and owned_row[1] is not None
-                            and (st.st_dev, st.st_ino) != (int(owned_row[0]), int(owned_row[1]))
-                        ):
+                        owned = self._owned_blob_identities(conn)
+                        if not self._is_owned_blob_file(sub_fd, digest, st, owned):
                             conn.rollback()
                             return "pending"
                         os.unlink(digest, dir_fd=sub_fd)
@@ -1570,20 +1568,20 @@ class WorkspaceStore:
         finally:
             os.close(state_fd)
 
-    def _read_custom_owned_digests(self, state_fd: int) -> set[str]:
-        """Return digests proven owned by this custom database, or empty set."""
+    def _read_custom_owned_digests(self, state_fd: int) -> dict[str, tuple[int, int]]:
+        """Return blob identities proven owned by this custom database."""
         try:
             st = os.stat(self.db_path.name, dir_fd=state_fd, follow_symlinks=False)
         except FileNotFoundError:
-            return set()
+            return {}
         except OSError as exc:
             raise CorruptStoreError(f"unverifiable state database: {exc}") from exc
         if not stat_module.S_ISREG(st.st_mode):
-            return set()
+            return {}
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                return self._owned_digests(conn)
+                return self._owned_blob_identities(conn)
             finally:
                 conn.rollback()
 
@@ -1628,7 +1626,7 @@ class WorkspaceStore:
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    owned = self._owned_digests(conn)
+                    owned = self._owned_blob_identities(conn)
                     claims, ambiguous = self._sibling_database_claims(state_fd)
                     self._reclaim_shared_blobs(state_fd, owned, None if ambiguous else claims)
                 finally:
@@ -1649,16 +1647,38 @@ class WorkspaceStore:
                 os.unlink(name, dir_fd=state_fd)
 
     @staticmethod
-    def _owned_digests(conn: sqlite3.Connection) -> set[str]:
-        """Digests this database's own rows prove it owns."""
+    def _owned_blob_identities(conn: sqlite3.Connection) -> dict[str, tuple[int, int]]:
+        """Blob identities (st_dev, st_ino) this database provably owns."""
         tables = {
             str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        owned: set[str] = set()
-        for table in ("blobs", "blob_refs", "pending_blob_deletions"):
-            if table in tables:
-                owned.update(str(row[0]) for row in conn.execute(f"SELECT digest FROM {table}"))
-        return owned
+        if "blob_ownership" not in tables:
+            return {}
+        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(blob_ownership)")}
+        if "st_dev" not in cols or "st_ino" not in cols:
+            return {}
+        rows = conn.execute(
+            "SELECT digest, st_dev, st_ino FROM blob_ownership"
+            " WHERE st_dev IS NOT NULL AND st_ino IS NOT NULL"
+        ).fetchall()
+        return {str(row[0]): (int(row[1]), int(row[2])) for row in rows}
+
+    def _is_owned_blob_file(
+        self,
+        sub_fd: int,
+        name: str,
+        fst: os.stat_result,
+        owned: dict[str, tuple[int, int]],
+    ) -> bool:
+        """Return True only if `name` is a regular file matching its recorded identity and hash."""
+        if not stat_module.S_ISREG(fst.st_mode):
+            return False
+        expected_id = owned.get(name)
+        if expected_id is None:
+            return False
+        if (fst.st_dev, fst.st_ino) != expected_id:
+            return False
+        return self._file_matches_digest(sub_fd, name, name)
 
     def _sibling_database_claims(self, state_fd: int) -> tuple[set[str], bool]:
         """Digests claimed by other databases under the state directory.
@@ -1754,7 +1774,7 @@ class WorkspaceStore:
         return "claimed" if digest in claims else "free"
 
     def _reclaim_shared_blobs(
-        self, state_fd: int, owned: set[str], claims: set[str] | None
+        self, state_fd: int, owned: dict[str, tuple[int, int]], claims: set[str] | None
     ) -> None:
         """Unlink shared shards proven owned and not claimed by a sibling."""
         try:
@@ -1790,7 +1810,7 @@ class WorkspaceStore:
         return hasher.hexdigest() == digest
 
     def _reclaim_blobs_in_dir(
-        self, blobs_fd: int, owned: set[str], claims: set[str] | None
+        self, blobs_fd: int, owned: dict[str, tuple[int, int]], claims: set[str] | None
     ) -> None:
         """Unlink shards in blobs_fd proven owned and not claimed by a sibling.
 
@@ -1823,7 +1843,12 @@ class WorkspaceStore:
                 os.rmdir(prefix, dir_fd=blobs_fd)
 
     def _reclaim_blob_entry(
-        self, sub_fd: int, prefix: str, name: str, owned: set[str], claims: set[str]
+        self,
+        sub_fd: int,
+        prefix: str,
+        name: str,
+        owned: dict[str, tuple[int, int]],
+        claims: set[str],
     ) -> None:
         if name.startswith(".tmp-"):
             self._unlink_verified_temp(sub_fd, prefix, name)
@@ -1837,13 +1862,11 @@ class WorkspaceStore:
             fst = os.stat(name, dir_fd=sub_fd, follow_symlinks=False)
         except OSError:
             return
-        if not stat_module.S_ISREG(fst.st_mode):
-            return
-        if not self._file_matches_digest(sub_fd, name, name):
+        if not self._is_owned_blob_file(sub_fd, name, fst, owned):
             return
         os.unlink(name, dir_fd=sub_fd)
 
-    def _clear_owned_blob_root(self, owned: set[str]) -> None:
+    def _clear_owned_blob_root(self, owned: dict[str, tuple[int, int]]) -> None:
         """Remove only blobs this database provably owns; preserve all else."""
         anchor, parts = self._blob_root_parts()
         try:

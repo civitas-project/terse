@@ -78,7 +78,7 @@ candidate() {
     # and one explicit smoke comparison checks the wiring. Qualification is
     # never automatic: it needs an explicit request, a validated policy and an
     # available budget, so it is not part of this replay.
-    run worker_plan "$ROOT" uv run python benchmarks/worker_paired.py --mode plan --policy docs/audit/m33-m40/r1/benchmark-policy.json --json
+    run worker_plan "$ROOT" uv run python benchmarks/worker_paired.py --mode plan --json
     run worker_smoke "$ROOT" uv run python benchmarks/worker_paired.py --mode smoke --workload short_pass --json
     run wheel "$ROOT" uv build --wheel
     run wheel_install "$ROOT" sh -c "rm -rf '$OUT/wheel-venv' && python3 -m venv '$OUT/wheel-venv' && '$OUT/wheel-venv/bin/pip' install --quiet dist/terse-*.whl && '$OUT/wheel-venv/bin/terse' --version && '$OUT/wheel-venv/bin/pip' uninstall -y terse"

@@ -182,3 +182,201 @@ def test_default_store_keeps_its_state_directory_behavior(tmp_path) -> None:
     service.purge_all()
     assert not (ws / ".terse").exists()
     assert service.index().files == 1
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_matching_foreign_file_before_put_blob_preserved(tmp_path: Path, custom: bool) -> None:
+    import hashlib
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store = (
+        WorkspaceStore(ws, db_path=tmp_path / "custom" / "a.db") if custom else WorkspaceStore(ws)
+    )
+    data = b"foreign-matching-data"
+    digest = hashlib.sha256(data).hexdigest()
+    blob_file = store.blob_path(digest)
+    blob_file.parent.mkdir(parents=True, exist_ok=True)
+    blob_file.write_bytes(data)
+
+    assert store.put_blob(data, ref_id="r1", relpath="a.py", expires_at=100.0) == digest
+    store.purge_expired(now=200.0, checkpoint_cutoff=0.0)
+    assert blob_file.read_bytes() == data
+
+    store.clear_all()
+    assert blob_file.read_bytes() == data
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_non_matching_foreign_file_before_put_blob_refused_and_preserved(
+    tmp_path: Path, custom: bool
+) -> None:
+    import hashlib
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store = (
+        WorkspaceStore(ws, db_path=tmp_path / "custom" / "a.db") if custom else WorkspaceStore(ws)
+    )
+    data = b"expected-data"
+    digest = hashlib.sha256(data).hexdigest()
+    blob_file = store.blob_path(digest)
+    blob_file.parent.mkdir(parents=True, exist_ok=True)
+    blob_file.write_bytes(b"foreign-different")
+
+    with pytest.raises(CorruptStoreError):
+        store.put_blob(data, ref_id="r1", relpath="a.py", expires_at=4102444800.0)
+    assert blob_file.read_bytes() == b"foreign-different"
+
+
+def test_replacement_file_different_identity_preserved_across_operations(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store = WorkspaceStore(ws)
+    data = b"owned-data"
+    digest = store.put_blob(data, ref_id="r1", relpath="a.py", expires_at=100.0)
+    blob_file = store.blob_path(digest)
+
+    # Replace with a new file (different st_ino) at the same path
+    tmp_replace = blob_file.with_name("replace.tmp")
+    tmp_replace.write_bytes(b"replaced-content")
+    tmp_replace.replace(blob_file)
+
+    with pytest.raises(CorruptStoreError):
+        store.put_blob(data, ref_id="r1", relpath="a.py", expires_at=4102444800.0)
+    assert blob_file.read_bytes() == b"replaced-content"
+
+    store.purge_expired(now=200.0, checkpoint_cutoff=0.0)
+    assert blob_file.read_bytes() == b"replaced-content"
+
+    store.clear_all()
+    assert blob_file.read_bytes() == b"replaced-content"
+
+
+def test_null_identity_preserved_on_reclaim_and_clear_all(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store = WorkspaceStore(ws)
+    data = b"legacy-null-id"
+    digest = store.put_blob(data, ref_id="r1", relpath="a.py", expires_at=100.0)
+    blob_file = store.blob_path(digest)
+
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("UPDATE blob_ownership SET st_dev=NULL, st_ino=NULL WHERE digest=?", (digest,))
+        conn.commit()
+
+    store.purge_expired(now=200.0, checkpoint_cutoff=0.0)
+    assert blob_file.read_bytes() == data
+
+    store.clear_all()
+    assert blob_file.read_bytes() == data
+
+
+def test_new_publication_replaces_obsolete_generation_identity(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store = WorkspaceStore(ws)
+    data = b"republished-data"
+    digest = store.put_blob(data, ref_id="r1", relpath="a.py", expires_at=4102444800.0)
+    blob_file = store.blob_path(digest)
+
+    # Simulate obsolete generation identity in blob_ownership and missing file
+    blob_file.unlink()
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute(
+            "UPDATE blob_ownership SET st_dev=-1, st_ino=-1 WHERE digest=?",
+            (digest,),
+        )
+        conn.commit()
+
+    store.put_blob(data, ref_id="r1", relpath="a.py", expires_at=4102444800.0)
+    st = blob_file.stat()
+    with sqlite3.connect(store.db_path) as conn:
+        row = conn.execute(
+            "SELECT st_dev, st_ino FROM blob_ownership WHERE digest=?",
+            (digest,),
+        ).fetchone()
+    assert row == (st.st_dev, st.st_ino)
+
+
+def test_legacy_v3_blob_ownership_table_before_migration_preserves_blobs(tmp_path: Path) -> None:
+    import hashlib
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store = WorkspaceStore(ws)
+    store.ensure_schema()
+    data = b"legacy-v3-blob"
+    digest = hashlib.sha256(data).hexdigest()
+    blob_file = store.blob_path(digest)
+    blob_file.parent.mkdir(parents=True, exist_ok=True)
+    blob_file.write_bytes(data)
+
+    # Downgrade blob_ownership to legacy v3 schema (digest, created_at only)
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("DROP TABLE blob_ownership")
+        conn.execute(
+            "CREATE TABLE blob_ownership (digest TEXT PRIMARY KEY, created_at REAL NOT NULL)"
+        )
+        conn.execute("INSERT INTO blob_ownership(digest, created_at) VALUES(?, 1.0)", (digest,))
+        conn.commit()
+
+    store.clear_all()
+    assert blob_file.read_bytes() == data
+
+
+def test_active_writer_temp_preserved_during_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store, _ = _stores(tmp_path, ws)
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_replace = WorkspaceStore._ensure_blob_bytes
+
+    def paused_ensure(self: WorkspaceStore, digest: str, data: bytes, **kwargs: object):
+        # Register an active temp and pause before completion
+        sub_fd = self._open_blob_subdir(digest, create=True)
+        try:
+            import os
+
+            fd = os.open(
+                ".tmp-active-writer",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=sub_fd,
+            )
+            st = os.fstat(fd)
+            os.close(fd)
+            self._owned_temps[(digest[:2], ".tmp-active-writer")] = (st.st_dev, st.st_ino)
+            self._active_temps.add((digest[:2], ".tmp-active-writer"))
+            entered.set()
+            release.wait(timeout=5.0)
+        finally:
+            self._active_temps.discard((digest[:2], ".tmp-active-writer"))
+            os.close(sub_fd)
+        return orig_replace(self, digest, data, **kwargs)
+
+    monkeypatch.setattr(WorkspaceStore, "_ensure_blob_bytes", paused_ensure)
+
+    writer = threading.Thread(
+        target=lambda: store.put_blob(
+            b"concurrent-data", ref_id="r1", relpath="a.py", expires_at=4102444800.0
+        )
+    )
+    writer.start()
+    assert entered.wait(timeout=5.0)
+
+    # Stale cleanup must not unlink the active writer's temporary file
+    import hashlib
+
+    digest = hashlib.sha256(b"concurrent-data").hexdigest()
+    active_tmp = store.blobs_dir / digest[:2] / ".tmp-active-writer"
+    assert active_tmp.exists()
+    store._clear_owned_blob_root({})
+    assert active_tmp.exists()
+
+    release.set()
+    writer.join(timeout=5.0)

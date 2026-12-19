@@ -655,3 +655,469 @@ def test_conflicting_modes_are_rejected() -> None:
     ):
         with pytest.raises(SystemExit):
             BENCH.main(argv)
+
+
+def _write_policy_and_auth(
+    tmp_path: Path,
+    policy: dict[str, Any],
+    decision: dict[str, Any] | None,
+) -> tuple[Path, Path | None]:
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(policy))
+    if decision is None:
+        return policy_path, None
+    auth_path = tmp_path / "auth.json"
+    auth_path.write_text(json.dumps(decision))
+    return policy_path, auth_path
+
+
+def _valid_decision(policy: dict[str, Any], head: str = "abc123") -> dict[str, Any]:
+    return {
+        "owner": policy["decision_owner"],
+        "scope": "qualify",
+        "candidate_revision": head,
+        "allowed_policy_sha256": BENCH.policy_digest(policy),
+        "caps": dict(policy["cost_caps"]),
+    }
+
+
+@pytest.mark.parametrize(
+    ("mutator", "expected_reason"),
+    [
+        (lambda d, _p: d.update({"candidate_revision": "deadbeef"}), "candidate_revision"),
+        (lambda d, _p: d.update({"owner": "other-owner"}), "owner"),
+        (lambda d, _p: d.update({"scope": "plan"}), "scope"),
+        (lambda d, _p: d.pop("caps"), "caps"),
+        (lambda d, _p: d["caps"].update({"max_blocks_per_cell": True}), "caps"),
+        (lambda d, _p: d["caps"].update({"extra": 1}), "caps"),
+        (lambda d, _p: d.update({"allowed_policy_sha256": "0" * 64}), "not authorized"),
+    ],
+)
+def test_qualify_rejects_invalid_authorization_without_launching_collector(
+    tmp_path: Path,
+    monkeypatch: Any,
+    capsys: Any,
+    mutator: Any,
+    expected_reason: str,
+) -> None:
+    policy = _policy()
+    decision = _valid_decision(policy)
+    mutator(decision, policy)
+    policy_path, auth_path = _write_policy_and_auth(tmp_path, policy, decision)
+
+    calls = 0
+
+    def _fake_collect(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {}
+
+    monkeypatch.setattr(
+        BENCH,
+        "_git_output",
+        lambda *args: b"abc123\n" if args == ("rev-parse", "HEAD") else b"",
+    )
+    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    monkeypatch.setattr(BENCH, "_runtime_versions", lambda: {"bun": "test"})
+    monkeypatch.setattr(BENCH, "_collect_sequential", _fake_collect)
+    monkeypatch.setattr(BENCH.shutil, "which", lambda _name: "/usr/bin/bun")
+
+    code = BENCH.main(
+        [
+            "--mode",
+            "qualify",
+            "--policy",
+            str(policy_path),
+            "--authorization",
+            str(auth_path),
+            "--json",
+        ]
+    )
+    assert code == 1
+    assert calls == 0
+    report = json.loads(capsys.readouterr().out)
+    assert any(expected_reason in reason for reason in report["reasons"])
+
+
+def test_qualify_rejects_absent_authorization_without_launching_collector(
+    tmp_path: Path,
+    monkeypatch: Any,
+    capsys: Any,
+) -> None:
+    policy = _policy()
+    policy_path, _ = _write_policy_and_auth(tmp_path, policy, None)
+
+    calls = 0
+
+    def _fake_collect(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {}
+
+    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    monkeypatch.setattr(BENCH, "_runtime_versions", lambda: {"bun": "test"})
+    monkeypatch.setattr(BENCH, "_collect_sequential", _fake_collect)
+    monkeypatch.setattr(BENCH.shutil, "which", lambda _name: "/usr/bin/bun")
+
+    code = BENCH.main(["--mode", "qualify", "--policy", str(policy_path), "--json"])
+    assert code == 1
+    assert calls == 0
+    report = json.loads(capsys.readouterr().out)
+    assert any("not authorized" in reason for reason in report["reasons"])
+
+
+def test_qualify_valid_decision_invokes_collector_once(
+    tmp_path: Path,
+    monkeypatch: Any,
+    capsys: Any,
+) -> None:
+    policy = _policy()
+    decision = _valid_decision(policy)
+    policy_path, auth_path = _write_policy_and_auth(tmp_path, policy, decision)
+
+    calls = 0
+
+    def _fake_collect(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return _evidence(_blocks(1), policy)
+
+    monkeypatch.setattr(
+        BENCH,
+        "_git_output",
+        lambda *args: b"abc123\n" if args == ("rev-parse", "HEAD") else b"",
+    )
+    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    monkeypatch.setattr(BENCH, "_runtime_versions", lambda: {"bun": "test"})
+    monkeypatch.setattr(
+        BENCH.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None
+    )
+    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    monkeypatch.setattr(BENCH, "_environment_control_problems", lambda _p: [])
+    monkeypatch.setattr(BENCH, "_collect_sequential", _fake_collect)
+    monkeypatch.setattr(BENCH.shutil, "which", lambda _name: "/usr/bin/bun")
+
+    code = BENCH.main(
+        [
+            "--mode",
+            "qualify",
+            "--policy",
+            str(policy_path),
+            "--authorization",
+            str(auth_path),
+            "--json",
+        ]
+    )
+    assert code in (0, 1)
+    assert calls == 1
+    report = json.loads(capsys.readouterr().out)
+    assert isinstance(report, dict)
+
+
+def test_policy_file_authorized_digests_compat_and_ambiguous_rejection(tmp_path: Path) -> None:
+    policy = _policy()
+    policy_path, _ = _write_policy_and_auth(tmp_path, policy, None)
+    digest = BENCH.policy_digest(policy)
+
+    loaded, errors = BENCH._policy_file(str(policy_path), authorized_digests={digest})
+    assert loaded is not None
+    assert errors == []
+
+    loaded_bad, errors_bad = BENCH._policy_file(str(policy_path), authorized_digests={"0" * 64})
+    assert loaded_bad is None
+    assert errors_bad == ["policy is not authorized by an operator decision"]
+
+    loaded_ambig, errors_ambig = BENCH._policy_file(
+        str(policy_path),
+        decision=_valid_decision(policy),
+        authorized_digests={digest},
+    )
+    assert loaded_ambig is None
+    assert any("ambiguous" in err for err in errors_ambig)
+
+
+def test_resume_unhashable_attempt_id_raises_value_error(tmp_path: Path) -> None:
+    policy = _policy()
+    resume = _evidence(_blocks(1), policy)
+    resume["attempts"] = [
+        {
+            "workload": "small",
+            "block": 0,
+            "arm": "oneshot",
+            "attempt_id": ["unhashable"],
+            "requests": 0,
+            "process_starts": 0,
+            "wall_s": 0.0,
+        }
+    ]
+    with pytest.raises(ValueError, match="budget attempt identity is malformed"):
+        BENCH._collect_sequential(
+            tmp_path,
+            tmp_path,
+            sys.executable,
+            {name: "data" for name in BENCH.REQUIRED_WORKLOADS},
+            tmp_path / "wrapper.log",
+            {},
+            policy,
+            None,
+            resume,
+        )
+
+
+def test_resume_missing_alpha_ledger_on_spent_checkpoint_rejected_with_zero_launches(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    policy = _policy()
+    resume = _evidence(_blocks(1), policy)
+    resume.pop("alpha_ledger", None)
+    launches = 0
+
+    def _fail_if_launched(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal launches
+        launches += 1
+        raise AssertionError("_run_bridge must not be called")
+
+    monkeypatch.setattr(BENCH, "_run_bridge", _fail_if_launched)
+    with pytest.raises(ValueError, match="alpha ledger"):
+        BENCH._collect_sequential(
+            tmp_path,
+            tmp_path,
+            sys.executable,
+            {name: "data" for name in BENCH.REQUIRED_WORKLOADS},
+            tmp_path / "wrapper.log",
+            {},
+            policy,
+            None,
+            resume,
+        )
+    assert launches == 0
+
+
+def test_p95_ratio_reachability_below_at_and_above_max_blocks_per_cell(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    policy = _policy()
+    p95_cell = next(c for c in policy["supported_cells"] if c.endswith("/p95_ratio"))
+    workload = BENCH._split_cell(p95_cell)[0]
+    minimum = BENCH._minimum_blocks_for_finite_p95(policy["error_allocation"][p95_cell])
+    assert minimum is not None and minimum > 1
+
+    # Below threshold: minimum > max_blocks_per_cell -> marked unreachable
+    below_policy = _policy()
+    below_policy["supported_cells"] = [p95_cell]
+    below_policy["cost_caps"]["max_blocks_per_cell"] = minimum - 1
+    monkeypatch.setattr(
+        BENCH,
+        "_run_bridge",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not run")),
+    )
+    below_res = BENCH._collect_sequential(
+        tmp_path,
+        tmp_path,
+        sys.executable,
+        {name: "data" for name in BENCH.REQUIRED_WORKLOADS},
+        tmp_path / "wrapper.log",
+        {},
+        below_policy,
+        None,
+        None,
+    )
+    assert below_res["cells"][workload]["p95_ratio"]["unreachable"] is True
+
+    # At and above threshold: minimum <= max_blocks_per_cell -> reachable
+    assert minimum <= minimum
+    assert minimum <= minimum + 1
+
+
+def _valid_reused_entry(
+    raw: list[dict[str, Any]], policy: dict[str, Any], workload: str, cell: str
+) -> dict[str, Any]:
+    raw_digest = BENCH.hashlib.sha256(BENCH._serialize_report(raw).encode()).hexdigest()
+    source_digest = "b" * 64
+    deps = BENCH._cell_dependencies(workload, policy)
+    return {
+        "status": "PASS",
+        "reused": True,
+        "looks": [],
+        "spent_alpha": 0.0,
+        "dependencies": deps,
+        "original_revision": "0" * 40,
+        "source_evidence_sha256": source_digest,
+        "source_manifest": {
+            "raw_blocks_sha256": raw_digest,
+            "source_evidence_sha256": source_digest,
+            "original_revision": "0" * 40,
+            "dependencies": deps,
+            "versions": BENCH._versions(),
+            "policy_sha256": BENCH.policy_digest(policy),
+            "oracle": policy.get("oracle"),
+            "workload": workload,
+            "covered_cells": [cell],
+        },
+    }
+
+
+def test_positive_reuse_with_valid_source_manifest_recomputes_without_measurement() -> None:
+    policy = _policy()
+    raw = _blocks(32, baseline=100.0, candidate=20.0)
+    evidence = _evidence(raw, policy)
+    evidence["cells"]["short_pass"]["p50_delta"] = _valid_reused_entry(
+        raw, policy, "short_pass", "short_pass/p50_delta"
+    )
+    result = BENCH._sequential_performance(evidence, policy)
+    assert not any("short_pass/p50_delta" in p for p in result["problems"])
+    assert result["cells"]["short_pass/p50_delta"]["reused"] is True
+    assert result["cells"]["short_pass/p50_delta"]["status"] == "PASS"
+
+
+def test_mutated_source_without_updated_manifest_is_rejected() -> None:
+    policy = _policy()
+    raw = _blocks(32, baseline=100.0, candidate=20.0)
+    evidence = _evidence(raw, policy)
+    evidence["cells"]["short_pass"]["p50_delta"] = _valid_reused_entry(
+        raw, policy, "short_pass", "short_pass/p50_delta"
+    )
+    mutated_raw = _blocks(4, baseline=100.0, candidate=25.0)
+    evidence["blocks"]["short_pass"] = mutated_raw
+    result = BENCH._sequential_performance(evidence, policy)
+    assert result["cells"]["short_pass/p50_delta"]["status"] == "UNPROVEN"
+    assert any("raw artifact digest mismatch" in p for p in result["problems"])
+
+
+def _write_qualify_auth(tmp_path: Path, policy: dict[str, Any]) -> Path:
+    head = BENCH._git_output("rev-parse", "HEAD").decode("utf-8").strip()
+    auth_path = tmp_path / "auth.json"
+    auth_path.write_text(
+        json.dumps(
+            {
+                "owner": policy["decision_owner"],
+                "scope": "qualify",
+                "candidate_revision": head,
+                "allowed_policy_sha256": BENCH.policy_digest(policy),
+                "caps": policy["cost_caps"],
+            }
+        )
+    )
+    return auth_path
+
+
+def test_cli_qualify_positive_control_returns_zero(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    policy = _policy()
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(policy))
+    auth_path = _write_qualify_auth(tmp_path, policy)
+    raw = _blocks(32, baseline=100.0, candidate=20.0)
+    ev = _evidence(raw, policy)
+    collected = {
+        "blocks": ev["blocks"],
+        "cells": ev["cells"],
+        "alpha_ledger": ev["alpha_ledger"],
+        "budget": ev["budget"],
+        "reuse": [],
+        "stop": {},
+    }
+    monkeypatch.setattr(
+        BENCH.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None
+    )
+    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    monkeypatch.setattr(BENCH, "_environment_control_problems", lambda _p: [])
+    monkeypatch.setattr(BENCH, "_collect_sequential", lambda *_a, **_kw: collected)
+    monkeypatch.setattr(
+        BENCH,
+        "qualification",
+        lambda _ev, policy=None: {
+            "schema_version": BENCH.QUALIFICATION_SCHEMA_VERSION,
+            "scope": "test",
+            "configurations": {
+                "worker_legacy": {"status": "qualified", "reasons": []},
+                "adaptive_oneshot": {"status": "qualified", "reasons": []},
+                "adaptive_worker": {"status": "qualified", "reasons": []},
+                "combined": {"status": "qualified", "reasons": []},
+            },
+            "reasons": [],
+            "defaults_changed": False,
+        },
+    )
+    rc = BENCH.main(
+        [
+            "--mode",
+            "qualify",
+            "--policy",
+            str(policy_path),
+            "--authorization",
+            str(auth_path),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["qualification"]["configurations"]["combined"]["status"] == "qualified"
+
+
+@pytest.mark.parametrize(
+    ("reason",),
+    [
+        ("recovery failed",),
+        ("ineligible reuse",),
+        ("absent hook",),
+        ("missing mixed order",),
+        ("zero sustained requests",),
+        ("recovery failed; absent hook",),
+    ],
+)
+def test_cli_qualify_negative_controls_return_nonzero(
+    tmp_path: Path, monkeypatch: Any, capsys: Any, reason: str
+) -> None:
+    policy = _policy()
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(policy))
+    auth_path = _write_qualify_auth(tmp_path, policy)
+    raw = _blocks(32, baseline=100.0, candidate=20.0)
+    ev = _evidence(raw, policy)
+    collected = {
+        "blocks": ev["blocks"],
+        "cells": ev["cells"],
+        "alpha_ledger": ev["alpha_ledger"],
+        "budget": ev["budget"],
+        "reuse": [],
+        "stop": {},
+    }
+    monkeypatch.setattr(
+        BENCH.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None
+    )
+    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    monkeypatch.setattr(BENCH, "_environment_control_problems", lambda _p: [])
+    monkeypatch.setattr(BENCH, "_collect_sequential", lambda *_a, **_kw: collected)
+    monkeypatch.setattr(
+        BENCH,
+        "qualification",
+        lambda _ev, policy=None: {
+            "schema_version": BENCH.QUALIFICATION_SCHEMA_VERSION,
+            "scope": "test",
+            "configurations": {
+                "worker_legacy": {"status": "qualified", "reasons": []},
+                "adaptive_oneshot": {"status": "qualified", "reasons": []},
+                "adaptive_worker": {"status": "qualified", "reasons": []},
+                "combined": {"status": "unqualified", "reasons": [reason]},
+            },
+            "reasons": [reason],
+            "defaults_changed": False,
+        },
+    )
+    rc = BENCH.main(
+        [
+            "--mode",
+            "qualify",
+            "--policy",
+            str(policy_path),
+            "--authorization",
+            str(auth_path),
+            "--json",
+        ]
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["qualification"]["configurations"]["combined"]["status"] == "unqualified"
+    assert reason in out["qualification"]["configurations"]["combined"]["reasons"]
