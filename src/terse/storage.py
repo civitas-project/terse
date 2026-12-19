@@ -1787,8 +1787,11 @@ class WorkspaceStore:
             self._reclaim_blobs_in_dir(blobs_fd, owned, claims)
         finally:
             os.close(blobs_fd)
-        with suppress(OSError):
-            os.rmdir("blobs", dir_fd=state_fd)
+        if claims is not None and not any(
+            name != self.db_path.name and name.endswith(".db") for name in os.listdir(state_fd)
+        ):
+            with suppress(OSError):
+                os.rmdir("blobs", dir_fd=state_fd)
 
     def _file_matches_digest(self, sub_fd: int, name: str, digest: str) -> bool:
         """Return True only if `name` in `sub_fd` is a regular file hashing to `digest`."""

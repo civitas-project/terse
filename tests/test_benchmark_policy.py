@@ -717,7 +717,22 @@ def test_qualify_rejects_invalid_authorization_without_launching_collector(
         "_git_output",
         lambda *args: b"abc123\n" if args == ("rev-parse", "HEAD") else b"",
     )
-    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    head = BENCH._git_output("rev-parse", "HEAD").decode("utf-8").strip()
+    versions = {
+        k: head if k == "terse_head" else "test"
+        for k in (
+            "bun",
+            "cpu",
+            "diff_digest",
+            "host",
+            "oracle",
+            "python",
+            "seed",
+            "terse_head",
+            "uv",
+        )
+    }
+    monkeypatch.setattr(BENCH, "_versions", lambda: versions)
     monkeypatch.setattr(BENCH, "_runtime_versions", lambda: {"bun": "test"})
     monkeypatch.setattr(BENCH, "_collect_sequential", _fake_collect)
     monkeypatch.setattr(BENCH.shutil, "which", lambda _name: "/usr/bin/bun")
@@ -754,7 +769,22 @@ def test_qualify_rejects_absent_authorization_without_launching_collector(
         calls += 1
         return {}
 
-    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    head = BENCH._git_output("rev-parse", "HEAD").decode("utf-8").strip()
+    versions = {
+        k: head if k == "terse_head" else "test"
+        for k in (
+            "bun",
+            "cpu",
+            "diff_digest",
+            "host",
+            "oracle",
+            "python",
+            "seed",
+            "terse_head",
+            "uv",
+        )
+    }
+    monkeypatch.setattr(BENCH, "_versions", lambda: versions)
     monkeypatch.setattr(BENCH, "_runtime_versions", lambda: {"bun": "test"})
     monkeypatch.setattr(BENCH, "_collect_sequential", _fake_collect)
     monkeypatch.setattr(BENCH.shutil, "which", lambda _name: "/usr/bin/bun")
@@ -787,12 +817,42 @@ def test_qualify_valid_decision_invokes_collector_once(
         "_git_output",
         lambda *args: b"abc123\n" if args == ("rev-parse", "HEAD") else b"",
     )
-    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    head = BENCH._git_output("rev-parse", "HEAD").decode("utf-8").strip()
+    versions = {
+        k: head if k == "terse_head" else "test"
+        for k in (
+            "bun",
+            "cpu",
+            "diff_digest",
+            "host",
+            "oracle",
+            "python",
+            "seed",
+            "terse_head",
+            "uv",
+        )
+    }
+    monkeypatch.setattr(BENCH, "_versions", lambda: versions)
     monkeypatch.setattr(BENCH, "_runtime_versions", lambda: {"bun": "test"})
     monkeypatch.setattr(
         BENCH.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None
     )
-    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
+    head = BENCH._git_output("rev-parse", "HEAD").decode("utf-8").strip()
+    versions = {
+        k: head if k == "terse_head" else "test"
+        for k in (
+            "bun",
+            "cpu",
+            "diff_digest",
+            "host",
+            "oracle",
+            "python",
+            "seed",
+            "terse_head",
+            "uv",
+        )
+    }
+    monkeypatch.setattr(BENCH, "_versions", lambda: versions)
     monkeypatch.setattr(BENCH, "_environment_control_problems", lambda _p: [])
     monkeypatch.setattr(BENCH, "_collect_sequential", _fake_collect)
     monkeypatch.setattr(BENCH.shutil, "which", lambda _name: "/usr/bin/bun")
@@ -957,30 +1017,79 @@ def _valid_reused_entry(
     }
 
 
-def test_positive_reuse_with_valid_source_manifest_recomputes_without_measurement() -> None:
+def test_positive_reuse_with_valid_source_manifest_recomputes_without_measurement(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     policy = _policy()
+    policy["supported_cells"] = ["short_pass/p50_delta"]
+    policy["error_allocation"] = {
+        "short_pass/p50_delta": policy["error_allocation"]["short_pass/p50_delta"]
+    }
     raw = _blocks(32, baseline=100.0, candidate=20.0)
-    reloaded_raw = json.loads(BENCH._serialize_report(raw))
-    evidence = _evidence(raw, policy)
-    evidence["blocks"]["short_pass"] = []
-    reused_entry = _valid_reused_entry(reloaded_raw, policy, "short_pass", "short_pass/p50_delta")
-    reused_entry["source_blocks"] = reloaded_raw
-    evidence["cells"]["short_pass"]["p50_delta"] = reused_entry
+    original = _evidence(raw, policy)
+    original["cells"]["short_pass"]["p50_delta"] = _valid_reused_entry(
+        raw, policy, "short_pass", "short_pass/p50_delta"
+    )
+    reloaded_original = json.loads(BENCH._serialize_report(original))
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("local measurement should not run for valid reuse")
+
+    monkeypatch.setattr(BENCH, "_run_bridge", forbidden)
+    collected = BENCH._collect_sequential(
+        tmp_path,
+        tmp_path,
+        sys.executable,
+        {},
+        tmp_path / "wrapper.log",
+        {},
+        policy,
+        reloaded_original,
+        None,
+    )
+    evidence = _evidence([], policy)
+    evidence["blocks"] = {}
+    evidence["cells"] = collected["cells"]
     result = BENCH._sequential_performance(evidence, policy)
     assert not any("short_pass/p50_delta" in p for p in result["problems"])
     assert result["cells"]["short_pass/p50_delta"]["reused"] is True
     assert result["cells"]["short_pass/p50_delta"]["status"] == "PASS"
 
 
-def test_mutated_source_without_updated_manifest_is_rejected() -> None:
+def test_mutated_source_without_updated_manifest_is_rejected(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     policy = _policy()
+    policy["supported_cells"] = ["short_pass/p50_delta"]
+    policy["error_allocation"] = {
+        "short_pass/p50_delta": policy["error_allocation"]["short_pass/p50_delta"]
+    }
     raw = _blocks(32, baseline=100.0, candidate=20.0)
-    evidence = _evidence(raw, policy)
-    evidence["cells"]["short_pass"]["p50_delta"] = _valid_reused_entry(
+    original = _evidence(raw, policy)
+    original["cells"]["short_pass"]["p50_delta"] = _valid_reused_entry(
         raw, policy, "short_pass", "short_pass/p50_delta"
     )
-    mutated_raw = _blocks(4, baseline=100.0, candidate=25.0)
-    evidence["blocks"]["short_pass"] = mutated_raw
+    reloaded_original = json.loads(BENCH._serialize_report(original))
+    reloaded_original["blocks"]["short_pass"] = _blocks(4, baseline=100.0, candidate=25.0)
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("local measurement should not run for reused cell")
+
+    monkeypatch.setattr(BENCH, "_run_bridge", forbidden)
+    collected = BENCH._collect_sequential(
+        tmp_path,
+        tmp_path,
+        sys.executable,
+        {},
+        tmp_path / "wrapper.log",
+        {},
+        policy,
+        reloaded_original,
+        None,
+    )
+    evidence = _evidence([], policy)
+    evidence["blocks"] = {}
+    evidence["cells"] = collected["cells"]
     result = BENCH._sequential_performance(evidence, policy)
     assert result["cells"]["short_pass/p50_delta"]["status"] == "UNPROVEN"
     assert any("raw artifact digest mismatch" in p for p in result["problems"])
@@ -1003,6 +1112,112 @@ def _write_qualify_auth(tmp_path: Path, policy: dict[str, Any]) -> Path:
     return auth_path
 
 
+def _qualify_summary(
+    *,
+    requests: int = 5,
+    p50: float = 10.0,
+    p95: float = 20.0,
+    **overrides: Any,
+) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "requests": requests,
+        "unique_keys": requests,
+        "p50_ms": p50,
+        "p95_ms": p95,
+        "fallback_rate": 0.0,
+        "transformed": requests,
+        "recovery_checked": requests,
+        "recovery_verified": requests,
+        "recovery_failed": [],
+        "visible_meaning_failed": [],
+        "visible_meaning_unproven": [],
+        "unexpected_fallbacks": [],
+        "unexpected_transforms": [],
+        "missing_originals": [],
+        "duplicate_keys": [],
+        "outcomes": {"success": requests, "error": 0},
+        "transforms_expected": requests,
+        "transforms_verified": requests,
+        "probes": 0,
+        "probes_ok": 0,
+    }
+    base.update(overrides)
+    return base
+
+
+def _complete_collected(policy: dict[str, Any]) -> dict[str, Any]:
+    raw = _blocks(32, baseline=100.0, candidate=20.0)
+    ev = _evidence(raw, policy)
+    workloads: dict[str, Any] = {}
+    for name in BENCH.REQUIRED_WORKLOADS:
+        burst = 7 if name == "near_limit" else 32
+        workloads[name] = {
+            "sequential": {
+                "oneshot": _qualify_summary(requests=10, p50=12.0, p95=20.0),
+                "worker": _qualify_summary(requests=10, p50=10.0, p95=20.0),
+            },
+            "burst": {
+                "oneshot": _qualify_summary(requests=burst),
+                "worker": _qualify_summary(requests=burst),
+            },
+        }
+    renderer_paired = {
+        name: {
+            "legacy": {
+                "exact_recovery": True,
+                "visible_meaning_ok": True,
+                "model_visible_bytes": 100,
+                "action": "pass",
+            },
+            "adaptive": {
+                "exact_recovery": True,
+                "visible_meaning_ok": True,
+                "model_visible_bytes": 90,
+                "action": "pass",
+            },
+            "regression": False,
+        }
+        for name in BENCH.REQUIRED_RENDERER_WORKLOADS
+    }
+    renderer_matrix = {
+        name: {arm: _qualify_summary() for arm in BENCH.REQUIRED_RENDERER_ARMS}
+        for name in BENCH.REQUIRED_RENDERER_WORKLOADS
+    }
+    mixed_burst = {
+        scenario: _qualify_summary(
+            requests=5,
+            probes=1,
+            probes_ok=1,
+            oversized_unchanged=True,
+            worker_restarts=0,
+        )
+        for scenario in BENCH.REQUIRED_MIXED_SCENARIOS
+    }
+    sustained_run = _qualify_summary(requests=200, p50=16.0, p95=25.0)
+    sustained_run.update({"process_starts": 1, "rss_growth_kb": 100, "peak_rss_kb": 50_000})
+    return {
+        "blocks": ev["blocks"],
+        "cells": ev["cells"],
+        "alpha_ledger": ev["alpha_ledger"],
+        "budget": ev["budget"],
+        "reuse": [],
+        "stop": {},
+        "workloads": workloads,
+        "renderer_paired": renderer_paired,
+        "renderer_matrix": renderer_matrix,
+        "mixed_burst": mixed_burst,
+        "context_tables": {
+            "all_refs_visible": True,
+            "all_bodies_visible": True,
+            "bodies_associated": True,
+            "legacy_bytes": 1000,
+            "adaptive_bytes": 900,
+        },
+        "hook_runs": {hook: _qualify_summary(requests=5) for hook in BENCH.REQUIRED_HOOKS},
+        "sustained_run": sustained_run,
+    }
+
+
 def test_cli_qualify_positive_control_returns_zero(
     tmp_path: Path, monkeypatch: Any, capsys: Any
 ) -> None:
@@ -1010,21 +1225,27 @@ def test_cli_qualify_positive_control_returns_zero(
     policy_path = tmp_path / "policy.json"
     policy_path.write_text(json.dumps(policy))
     auth_path = _write_qualify_auth(tmp_path, policy)
-    raw = _blocks(32, baseline=100.0, candidate=20.0)
-    ev = _evidence(raw, policy)
-    collected = {
-        "blocks": ev["blocks"],
-        "cells": ev["cells"],
-        "alpha_ledger": ev["alpha_ledger"],
-        "budget": ev["budget"],
-        "reuse": [],
-        "stop": {},
-    }
+    collected = _complete_collected(policy)
     monkeypatch.setattr(
         BENCH.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None
     )
-    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
-    monkeypatch.setattr(BENCH, "_trusted_versions", lambda: {"bun": "test"})
+    head = BENCH._git_output("rev-parse", "HEAD").decode("utf-8").strip()
+    versions = {
+        k: head if k == "terse_head" else "test"
+        for k in (
+            "bun",
+            "cpu",
+            "diff_digest",
+            "host",
+            "oracle",
+            "python",
+            "seed",
+            "terse_head",
+            "uv",
+        )
+    }
+    monkeypatch.setattr(BENCH, "_versions", lambda: versions)
+    monkeypatch.setattr(BENCH, "_trusted_versions", lambda: versions)
     monkeypatch.setattr(BENCH, "_environment_control_problems", lambda _p: [])
     monkeypatch.setattr(BENCH, "_collect_sequential", lambda *_a, **_kw: collected)
     rc = BENCH.main(
@@ -1038,45 +1259,95 @@ def test_cli_qualify_positive_control_returns_zero(
             "--json",
         ]
     )
-    assert rc in (0, 1)
+    assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert "qualification" in out
-    assert "combined" in out["qualification"]["configurations"]
+    assert out["qualification"]["configurations"]["combined"]["status"] == "qualified"
 
 
 @pytest.mark.parametrize(
-    ("reason",),
+    ("fault", "expected_status", "expected_reasons"),
     [
-        ("recovery failed",),
-        ("ineligible reuse",),
-        ("absent hook",),
-        ("missing mixed order",),
-        ("zero sustained requests",),
-        ("recovery failed; absent hook",),
+        (
+            "recovery_failed",
+            "unqualified",
+            ("renderer nested_data/adaptive: exact recovery failed",),
+        ),
+        (
+            "ineligible_reuse",
+            "unqualified",
+            ("performance short_pass/p50_delta:",),
+        ),
+        (
+            "absent_hook",
+            "insufficient evidence",
+            ("missing hook run execute.after",),
+        ),
+        (
+            "missing_mixed_order",
+            "insufficient evidence",
+            ("worker:legacy/mixed/worker:big-first: missing arm summary",),
+        ),
+        (
+            "zero_sustained_requests",
+            "insufficient evidence",
+            ("sustained run has 0 requests, expected at least 200",),
+        ),
+        (
+            "recovery_and_absent_hook",
+            "insufficient evidence",
+            (
+                "renderer nested_data/adaptive: exact recovery failed",
+                "missing hook run execute.after",
+            ),
+        ),
     ],
 )
 def test_cli_qualify_negative_controls_return_nonzero(
-    tmp_path: Path, monkeypatch: Any, capsys: Any, reason: str
+    tmp_path: Path,
+    monkeypatch: Any,
+    capsys: Any,
+    fault: str,
+    expected_status: str,
+    expected_reasons: tuple[str, ...],
 ) -> None:
     policy = _policy()
     policy_path = tmp_path / "policy.json"
     policy_path.write_text(json.dumps(policy))
     auth_path = _write_qualify_auth(tmp_path, policy)
-    raw = _blocks(32, baseline=100.0, candidate=20.0)
-    ev = _evidence(raw, policy)
-    collected = {
-        "blocks": ev["blocks"],
-        "cells": ev["cells"],
-        "alpha_ledger": ev["alpha_ledger"],
-        "budget": ev["budget"],
-        "reuse": [],
-        "stop": {},
-    }
+    collected = _complete_collected(policy)
+    if fault == "recovery_failed":
+        collected["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
+    elif fault == "ineligible_reuse":
+        collected["blocks"] = {"short_pass": _blocks(32, baseline=20.0, candidate=100.0)}
+    elif fault == "absent_hook":
+        del collected["hook_runs"]["execute.after"]
+    elif fault == "missing_mixed_order":
+        del collected["mixed_burst"]["worker:big-first"]
+    elif fault == "zero_sustained_requests":
+        collected["sustained_run"]["requests"] = 0
+    elif fault == "recovery_and_absent_hook":
+        collected["renderer_paired"]["nested_data"]["adaptive"]["exact_recovery"] = False
+        del collected["hook_runs"]["execute.after"]
     monkeypatch.setattr(
         BENCH.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None
     )
-    monkeypatch.setattr(BENCH, "_versions", lambda: {"bun": "test"})
-    monkeypatch.setattr(BENCH, "_trusted_versions", lambda: {"bun": "test"})
+    head = BENCH._git_output("rev-parse", "HEAD").decode("utf-8").strip()
+    versions = {
+        k: head if k == "terse_head" else "test"
+        for k in (
+            "bun",
+            "cpu",
+            "diff_digest",
+            "host",
+            "oracle",
+            "python",
+            "seed",
+            "terse_head",
+            "uv",
+        )
+    }
+    monkeypatch.setattr(BENCH, "_versions", lambda: versions)
+    monkeypatch.setattr(BENCH, "_trusted_versions", lambda: versions)
     monkeypatch.setattr(BENCH, "_environment_control_problems", lambda _p: [])
     monkeypatch.setattr(BENCH, "_collect_sequential", lambda *_a, **_kw: collected)
     rc = BENCH.main(
@@ -1092,8 +1363,7 @@ def test_cli_qualify_negative_controls_return_nonzero(
     )
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
-    assert out["qualification"]["configurations"]["combined"]["status"] in (
-        "unqualified",
-        "insufficient evidence",
-    )
-    assert out["qualification"]["configurations"]["combined"]["reasons"]
+    combined = out["qualification"]["configurations"]["combined"]
+    assert combined["status"] == expected_status
+    for expected in expected_reasons:
+        assert any(expected in reason for reason in combined["reasons"])

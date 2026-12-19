@@ -3475,11 +3475,13 @@ def _parse_resume_state(
         and not attempts
         and used_wall >= max_wall
     )
-    if not is_minimal_terminal:
-        ledger_errors = _resume_ledger_problems(resume, policy, blocks)
-        if ledger_errors:
-            raise ValueError(f"invalid resumed alpha_ledger: {'; '.join(ledger_errors)}")
-    return dict(resumed_used), blocks, cells, reuse, failures, attempts
+    result = (dict(resumed_used), blocks, cells, reuse, failures, attempts)
+    if is_minimal_terminal:
+        return result
+    ledger_errors = _resume_ledger_problems(resume, policy, blocks)
+    if ledger_errors:
+        raise ValueError(f"invalid resumed alpha_ledger: {'; '.join(ledger_errors)}")
+    return result
 
 
 def _settle_arm_attempt(
@@ -3577,14 +3579,10 @@ def _collect_sequential(
             if isinstance(previous, dict)
             else []
         )
-        prev_versions = previous.get("versions") if isinstance(previous, dict) else None
-        prev_policy_sha = previous.get("policy_sha256") if isinstance(previous, dict) else None
-        prev_oracle = previous.get("oracle") if isinstance(previous, dict) else None
         for cell, entry in _reusable_cells(previous, policy, workload, supported).items():
             metric = _split_cell(cell)[1]
             if (current.get(metric) or {}).get("status") == "PASS":
                 continue
-            raw_digest = hashlib.sha256(_serialize_report(prev_blocks).encode()).hexdigest()
             current[metric] = {
                 "status": "PASS",
                 "reason": "reused evidence for unchanged dependencies",
@@ -3595,17 +3593,7 @@ def _collect_sequential(
                 "original_revision": entry.get("original_revision"),
                 "source_evidence_sha256": entry.get("source_evidence_sha256"),
                 "source_blocks": list(prev_blocks),
-                "source_manifest": {
-                    "raw_blocks_sha256": raw_digest,
-                    "source_evidence_sha256": entry.get("source_evidence_sha256"),
-                    "original_revision": entry.get("original_revision"),
-                    "dependencies": entry.get("dependencies"),
-                    "versions": prev_versions,
-                    "policy_sha256": prev_policy_sha,
-                    "oracle": prev_oracle,
-                    "workload": workload,
-                    "covered_cells": [cell],
-                },
+                "source_manifest": entry.get("source_manifest"),
             }
             reuse.append(
                 {
