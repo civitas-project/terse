@@ -2439,6 +2439,7 @@ def _ledger_problems(ledger: Any, policy: dict[str, Any]) -> list[str]:
         return ["alpha ledger missing"]
     problems: list[str] = []
     seen: set[tuple[Any, Any]] = set()
+    last_look: dict[str, int] = {}
     total = 0.0
     for entry in ledger:
         if not isinstance(entry, dict):
@@ -2459,6 +2460,12 @@ def _ledger_problems(ledger: Any, policy: dict[str, Any]) -> list[str]:
         if (cell, look) in seen:
             problems.append(f"alpha ledger repeats {cell} look {look}")
             continue
+        expected_look = last_look.get(cell, 0) + 1
+        if look != expected_look:
+            problems.append(
+                f"alpha ledger look {look} for {cell} out of sequence (expected {expected_look})"
+            )
+        last_look[cell] = look
         seen.add((cell, look))
         share = policy["error_allocation"][cell]
         expected = share * _spend_fraction(look)
@@ -2518,6 +2525,24 @@ def _budget_problems(
                 requests += arm.get("requests", 0) + arm.get("warmup_requests", 0)
                 starts += arm.get("process_starts", 0)
                 wall += arm.get("wall_s", 0.0)
+    attempts_raw = evidence.get("attempts")
+    if attempts_raw is not None:
+        if not isinstance(attempts_raw, list):
+            problems.append("budget attempts section is malformed")
+        else:
+            for attempt in attempts_raw:
+                if not isinstance(attempt, dict):
+                    problems.append("budget attempt entry is malformed")
+                    continue
+                req = attempt.get("requests")
+                st = attempt.get("process_starts")
+                ws = attempt.get("wall_s", 0.0)
+                if not _count(req) or not _count(st) or not _finite_number(ws) or ws < 0:
+                    problems.append("budget attempt counters are malformed")
+                    continue
+                requests += req
+                starts += st
+                wall += ws
     if used.get("blocks") != total_blocks:
         problems.append(
             f"budget blocks {used.get('blocks')!r} do not match raw blocks {total_blocks}"
@@ -2547,6 +2572,7 @@ def _sequential_performance(
         }
     problems: list[str] = []
     cells: dict[str, dict[str, Any]] = {}
+    expected_looks: set[tuple[str, int]] = set()
     raw_blocks = evidence.get("blocks")
     recorded = evidence.get("cells")
     if not isinstance(raw_blocks, dict):
@@ -2597,6 +2623,19 @@ def _sequential_performance(
                     "reused": True,
                 }
                 continue
+            if entry.get("unreachable") is True:
+                if (
+                    entry.get("status") != "UNPROVEN"
+                    or entry.get("looks") != []
+                    or entry.get("spent_alpha") != 0.0
+                    or not _nonempty(entry.get("reason"))
+                ):
+                    problems.append(f"{cell}: malformed deferred unreachable decision")
+                cells[cell] = {
+                    "status": "UNPROVEN",
+                    "reason": str(entry.get("reason") or "metric unreachable"),
+                }
+                continue
             recomputed = _cell_status(
                 metric,
                 parsed,
@@ -2604,6 +2643,8 @@ def _sequential_performance(
                 policy["baseline"],
                 policy["candidate"],
             )
+            for look_item in recomputed.get("looks") or []:
+                expected_looks.add((cell, int(look_item["look"])))
             if any(
                 entry.get(key) != recomputed[key]
                 for key in ("status", "reason", "looks", "spent_alpha")
@@ -2622,6 +2663,16 @@ def _sequential_performance(
             }
 
     problems.extend(_ledger_problems(evidence.get("alpha_ledger"), policy))
+    ledger_raw = evidence.get("alpha_ledger")
+    if isinstance(ledger_raw, list):
+        actual_looks = {
+            (e.get("cell"), e.get("look"))
+            for e in ledger_raw
+            if isinstance(e, dict) and isinstance(e.get("cell"), str) and _count(e.get("look"))
+        }
+        missing_looks = sorted(expected_looks - actual_looks)
+        if missing_looks:
+            problems.append(f"alpha ledger missing {len(missing_looks)} expected look(s)")
     problems.extend(_budget_problems(evidence, policy, raw_blocks))
     sustained_raw = evidence.get("sustained_run")
     sustained_missing = not isinstance(sustained_raw, dict) or not sustained_raw
@@ -3123,23 +3174,25 @@ def _collect_sequential(
     reuse: list[dict[str, Any]] = []
     stop: dict[str, str] = {}
     failures: list[str] = []
+    attempts: list[dict[str, Any]] = []
     if resume is not None:
-        resumed_used = resume["budget"]["used"]
-        for key in ("blocks", "requests", "process_starts", "wall_seconds"):
+        resumed_budget = resume.get("budget")
+        if not isinstance(resumed_budget, dict) or not isinstance(resumed_budget.get("used"), dict):
+            raise ValueError("invalid resumed budget section")
+        resumed_used = resumed_budget["used"]
+        for key in ("blocks", "requests", "process_starts"):
             val = resumed_used.get(key)
-            is_invalid = (
-                isinstance(val, bool)
-                or not isinstance(val, (int, float))
-                or not math.isfinite(val)
-                or val < 0
-            )
-            if is_invalid:
+            if not _count(val):
                 raise ValueError(f"invalid resumed budget counter {key}: {val!r}")
+        wall_val = resumed_used.get("wall_seconds")
+        if not _finite_number(wall_val) or wall_val < 0:
+            raise ValueError(f"invalid resumed budget counter wall_seconds: {wall_val!r}")
         budget["used"] = dict(resumed_used)
         blocks = {name: list(raw) for name, raw in (resume.get("blocks") or {}).items()}
         cells = {name: dict(entries) for name, entries in (resume.get("cells") or {}).items()}
         reuse = list(resume.get("reuse") or [])
         failures = list(resume.get("failures") or [])
+        attempts = list(resume.get("attempts") or [])
     max_wall = float(caps["max_wall_seconds"])
     used_wall = float(budget["used"]["wall_seconds"])
     remaining_wall = max(0.0, max_wall - used_wall)
@@ -3276,7 +3329,8 @@ def _collect_sequential(
                     aborted = f"{transport}: {error}"
                     break
                 finally:
-                    budget["used"]["wall_seconds"] += max(0.0, time.monotonic() - arm_start)
+                    arm_wall = max(0.0, time.monotonic() - arm_start)
+                    budget["used"]["wall_seconds"] += arm_wall
                     if run is not None:
                         budget["used"]["requests"] += len(run.get("records", []))
                         starts = int(run.get("process_starts", arm_starts))
@@ -3284,6 +3338,17 @@ def _collect_sequential(
                     else:
                         budget["used"]["requests"] += arm_requests
                         budget["used"]["process_starts"] += arm_starts
+                        attempts.append(
+                            {
+                                "workload": workload,
+                                "block": index,
+                                "arm": transport,
+                                "status": "failed",
+                                "requests": arm_requests,
+                                "process_starts": arm_starts,
+                                "wall_s": arm_wall,
+                            }
+                        )
                 records = [record for record in run["records"] if not record.get("warmup")]
                 arms[transport] = {
                     "samples": [record["latencyMs"] for record in records],
@@ -3295,6 +3360,18 @@ def _collect_sequential(
                     "wall_s": run["wall_s"],
                 }
             if aborted is not None:
+                for done_arm, arm_data in arms.items():
+                    attempts.append(
+                        {
+                            "workload": workload,
+                            "block": index,
+                            "arm": done_arm,
+                            "status": "partial_block",
+                            "requests": arm_data["requests"] + arm_data["warmup_requests"],
+                            "process_starts": arm_data["process_starts"],
+                            "wall_s": arm_data["wall_s"],
+                        }
+                    )
                 failures.append(f"{workload}/{aborted}")
                 stop[workload] = "integrity failure retained; no retry"
                 break
@@ -3338,6 +3415,7 @@ def _collect_sequential(
     budget.pop("deadline", None)
     return {
         "blocks": blocks,
+        "attempts": attempts,
         "cells": cells,
         "reuse": reuse,
         "stop": stop,
@@ -3518,6 +3596,24 @@ def _text_summary(value: dict[str, Any]) -> str:
     return _serialize_report(value)
 
 
+def _load_authorization(auth_path: Path | None) -> tuple[set[str] | None, list[str]]:
+    """Load an explicit operator authorization decision external to any report."""
+    if auth_path is None:
+        return None, []
+    try:
+        raw = json.loads(auth_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, [f"authorization file unreadable: {exc}"]
+    if not isinstance(raw, dict):
+        return None, ["authorization decision must be a JSON object"]
+    required_str = ("owner", "scope", "candidate_revision", "allowed_policy_sha256")
+    for field in required_str:
+        if not _nonempty(raw.get(field)):
+            return None, [f"authorization missing required field {field!r}"]
+    digest = str(raw["allowed_policy_sha256"])
+    return {digest}, []
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("plan", "smoke", "qualify"), default=None)
@@ -3532,6 +3628,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quick", action="store_true", help="deprecated bounded smoke alias")
     parser.add_argument("--resume", default=None, help="continue the same decision's ledger")
     parser.add_argument("--reuse-from", default=None, help="prior evidence for reuse analysis")
+    parser.add_argument(
+        "--authorization", type=Path, default=None, help="operator authorization decision JSON"
+    )
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--only", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -3552,6 +3651,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--resume is only valid with --mode qualify")
     if args.reuse_from is not None and args.mode not in (None, "plan", "qualify"):
         parser.error("--reuse-from is only valid for plan or qualify")
+    if args.authorization is not None and args.mode not in (None, "plan", "qualify"):
+        parser.error("--authorization is only valid for plan or qualify")
 
     if args.pairs is not None:
         mode = "legacy"
@@ -3567,10 +3668,15 @@ def main(argv: list[str] | None = None) -> int:
     if mode == "smoke" and args.workload is None:
         parser.error("--mode smoke requires --workload")
 
+    authorized_digests, auth_problems = _load_authorization(args.authorization)
+
     if mode == "plan":
         policy, policy_problems = (None, ["no policy supplied (--policy)"])
         if args.policy is not None:
-            policy, policy_problems = _policy_file(args.policy)
+            policy, policy_problems = _policy_file(
+                args.policy, authorized_digests=authorized_digests
+            )
+        policy_problems = [*auth_problems, *policy_problems]
         plan = _build_plan(
             policy,
             policy_problems,
@@ -3580,6 +3686,27 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(_serialize_report(plan) if args.json else _text_summary(plan))
         return 0
+
+    if mode == "qualify":
+        policy, policy_problems = _policy_file(args.policy, authorized_digests=authorized_digests)
+        policy_problems = [*auth_problems, *policy_problems]
+        if policy is None:
+            unavailable = {
+                "kind": "worker-paired-evidence",
+                "schema_version": EVIDENCE_SCHEMA_VERSION,
+                "mode": "qualify",
+                "evidence_kind": "measured",
+                "status": "UNPROVEN",
+                "reasons": policy_problems,
+                "versions": _versions(),
+                "dependencies": _dependency_identity(None),
+                "blocks": {},
+                "cells": {},
+                "alpha_ledger": [],
+                "budget": {"declared": None, "used": None},
+            }
+            print(_serialize_report(unavailable) if args.json else _text_summary(unavailable))
+            return 1
 
     bun = shutil.which("bun")
     if bun is None:
@@ -3684,8 +3811,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     evidence["qualification"] = qualification(evidence, policy=policy)
     print(_serialize_report(evidence) if args.json else _text_summary(evidence))
-    performance = evidence["qualification"].get("performance") or {}
-    return 0 if performance.get("status") == "PASS" else 1
+    return 0 if evidence["qualification"].get("status") == "PASS" else 1
 
 
 if __name__ == "__main__":
